@@ -18,15 +18,30 @@ fn linearToSrgb(c: vec3f) -> vec3f {
   return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
 
+// Linear, exposed color -> display.
+fn display(lin: vec3f, px: vec2i) -> vec4f {
+  var c = aces(lin);
+  c = pow(c, vec3f(P.contrast));
+  var s = linearToSrgb(c);
+  s += (rand01(u32(px.x) * 1973u + u32(px.y) * 9277u) - 0.5) / 255.0;
+  return vec4f(s, 1.0);
+}
+
 @fragment
 fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   let px = vec2i(fc.xy);
   let uv = fc.xy / vec2f(textureDimensions(hdrTex));
   var c = textureLoad(hdrTex, px, 0).rgb;
   c += textureSampleLevel(bloomTex, linearSamp, uv, 0.0).rgb * P.bloomStrength;
-  c = aces(c * P.exposure);
-  c = pow(c, vec3f(P.contrast));
-  var s = linearToSrgb(c);
-  s += (rand01(u32(px.x) * 1973u + u32(px.y) * 9277u) - 0.5) / 255.0;
-  return vec4f(s, 1.0);
+  return display(c * P.exposure, px);
+}
+
+// Offline: tonemaps the accumulation buffer (already exposed, see composite.wgsl).
+@group(1) @binding(3) var<storage, read> accIn: array<vec4f>;
+
+@fragment
+fn fsAccum(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+  let px = vec2i(fc.xy);
+  let i = u32(px.y) * u32(F.resolution.x) + u32(px.x);
+  return display(accIn[i].rgb, px);
 }

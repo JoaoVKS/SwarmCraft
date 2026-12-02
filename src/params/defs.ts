@@ -36,6 +36,7 @@ export const OUTPUT_SIZES: [string, number, number][] = [
 ];
 
 const RENDER = 'Render';
+const AUDIO = 'Audio';
 const BLOOM = 'Bloom';
 const DOF = 'Depth of field';
 const TRAILS = 'Trails';
@@ -132,13 +133,25 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'trailIntensity', label: 'Intensity', folder: TRAILS, kind: 'float', default: 0.8, min: 0, max: 5, step: 0.01 },
   { key: 'trailFade', label: 'Fade curve', folder: TRAILS, kind: 'float', default: 1.5, min: 0.2, max: 5, step: 0.01 },
 
+  // ── Audio analysis (CPU only; sources and modulation slots live in the panel) ──
+  { key: 'audioGain', label: 'Gain', folder: AUDIO, kind: 'float', default: 1, min: 0, max: 4, step: 0.05, cpu: true },
+  { key: 'audioAttack', label: 'Attack (s)', folder: AUDIO, kind: 'float', default: 0.02, min: 0.001, max: 0.5, step: 0.001, cpu: true },
+  { key: 'audioRelease', label: 'Release (s)', folder: AUDIO, kind: 'float', default: 0.25, min: 0.01, max: 2, step: 0.01, cpu: true },
+  { key: 'beatSensitivity', label: 'Beat sensitivity', folder: AUDIO, kind: 'float', default: 0.5, min: 0, max: 1, step: 0.01, cpu: true },
+  { key: 'beatDecay', label: 'Beat decay (s)', folder: AUDIO, kind: 'float', default: 0.2, min: 0.02, max: 1, step: 0.01, cpu: true },
+
   // ── Offline render (CPU only) ────────────────────────────────────────────
   { key: 'outSize', label: 'Resolution', folder: RENDER, kind: 'enum', default: 1, cpu: true, options: Object.fromEntries(OUTPUT_SIZES.map(([name], i) => [name, i])) },
   { key: 'outFps', label: 'FPS', folder: RENDER, kind: 'enum', default: 30, cpu: true, options: { '24': 24, '25': 25, '30': 30, '50': 50, '60': 60 } },
   { key: 'outSeconds', label: 'Duration (s)', folder: RENDER, kind: 'float', default: 10, min: 0.1, max: 600, step: 0.1, cpu: true },
   { key: 'outSubsteps', label: 'Substeps / frame', folder: RENDER, kind: 'int', default: 4, min: 1, max: 32, step: 1, cpu: true },
   { key: 'outPreroll', label: 'Pre-roll (s)', folder: RENDER, kind: 'float', default: 2, min: 0, max: 60, step: 0.1, cpu: true },
-  { key: 'outImages', label: 'Write PNG frames', folder: RENDER, kind: 'bool', default: true, cpu: true },
+  { key: 'outImages', label: 'Write image frames', folder: RENDER, kind: 'bool', default: true, cpu: true },
+  { key: 'outImageFormat', label: 'Image format', folder: RENDER, kind: 'enum', default: 0, cpu: true, options: { 'PNG (8-bit, tonemapped)': 0, 'EXR (16-bit linear)': 1, 'PNG + EXR': 2 } },
+  { key: 'outMotionBlur', label: 'Motion blur samples', folder: RENDER, kind: 'int', default: 1, min: 1, max: 64, step: 1, cpu: true },
+  { key: 'outShutter', label: 'Shutter (frame fraction)', folder: RENDER, kind: 'float', default: 0.5, min: 0.05, max: 1, step: 0.05, cpu: true },
+  { key: 'outAudioSync', label: 'Sync to audio file', folder: RENDER, kind: 'bool', default: false, cpu: true },
+  { key: 'outAudioStart', label: 'Audio start (s)', folder: RENDER, kind: 'float', default: 0, min: 0, max: 3600, step: 0.01, cpu: true },
   { key: 'cacheExport', label: 'Write Blender cache', folder: RENDER, kind: 'bool', default: false, cpu: true },
   { key: 'cacheFormat', label: 'Cache position format', folder: RENDER, kind: 'enum', default: 1, cpu: true, options: { '16-bit quantized': 1, float32: 0, float16: 2 } },
   { key: 'cacheStride', label: 'Every Nth particle', folder: RENDER, kind: 'int', default: 1, min: 1, max: 64, step: 1, cpu: true },
@@ -147,4 +160,4 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'cacheAgeLayer', label: 'Cache: age + layer', folder: RENDER, kind: 'bool', default: false, cpu: true },
 ];
 
-export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, GLOW, BLOOM, DOF, TRAILS, RENDER };
+export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };

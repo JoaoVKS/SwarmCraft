@@ -1,4 +1,6 @@
 import { Pane } from 'tweakpane';
+import { AUDIO_SIGNALS, type AudioFeatures } from '../audio/analyzer';
+import type { ModSlot } from '../audio/modulation';
 import { FOLDERS } from '../params/defs';
 import type { ParamDef, ParamRegistry } from '../params/registry';
 
@@ -12,6 +14,23 @@ export interface PanelHooks {
   onBenchmark(): void;
   onRender(): void;
   onCancelRender(): void;
+  /** Sets "Audio start" to the current playback position of the audio file. */
+  onMarkAudioStart(): void;
+}
+
+/** Audio controls that are not plain parameters: sources, meters, modulation slots. */
+export interface AudioPanel {
+  /** `status` is shown read-only and polled. */
+  state: { status: string };
+  features: AudioFeatures;
+  slots: ModSlot[];
+  /** Menu label -> parameter key for modulation targets. */
+  targets: Record<string, string>;
+  onMicrophone(): void;
+  onSystemAudio(): void;
+  onFile(): void;
+  onStop(): void;
+  onSlotChange(): void;
 }
 
 export interface Panel {
@@ -19,8 +38,14 @@ export interface Panel {
 }
 
 /** Builds the Tweakpane UI straight from the parameter definitions. */
-export function createPanel(container: HTMLElement, registry: ParamRegistry, presets: string[], hooks: PanelHooks): Panel {
-  const pane = new Pane({ container, title: 'Particles' });
+export function createPanel(
+  container: HTMLElement,
+  registry: ParamRegistry,
+  presets: string[],
+  hooks: PanelHooks,
+  audio?: AudioPanel,
+): Panel {
+  const pane = new Pane({ container, title: 'SwarmCraft' });
 
   const top = pane.addFolder({ title: 'Session' });
   const presetState = { preset: presets[0] };
@@ -64,6 +89,41 @@ export function createPanel(container: HTMLElement, registry: ParamRegistry, pre
   if (renderFolder) {
     renderFolder.addButton({ title: 'Choose folder & render' }).on('click', () => hooks.onRender());
     renderFolder.addButton({ title: 'Cancel render' }).on('click', () => hooks.onCancelRender());
+    const startIndex = renderFolder.children.findIndex((c) => 'key' in c && c.key === 'outAudioStart');
+    renderFolder
+      .addButton({ title: 'Audio start = playback position', index: startIndex >= 0 ? startIndex + 1 : undefined })
+      .on('click', () => hooks.onMarkAudioStart());
+  }
+
+  const audioFolder = folders.get(FOLDERS.AUDIO);
+  if (audioFolder && audio) {
+    // Sources and status above the analysis parameters.
+    let i = 0;
+    audioFolder.addBinding(audio.state, 'status', { label: 'Input', readonly: true, interval: 250, index: i++ });
+    audioFolder.addButton({ title: 'Microphone', index: i++ }).on('click', () => audio.onMicrophone());
+    audioFolder.addButton({ title: 'System / tab audio', index: i++ }).on('click', () => audio.onSystemAudio());
+    audioFolder.addButton({ title: 'Audio file…', index: i++ }).on('click', () => audio.onFile());
+    audioFolder.addButton({ title: 'Stop audio', index: i++ }).on('click', () => audio.onStop());
+    for (const sig of AUDIO_SIGNALS) {
+      audioFolder.addBinding(audio.features, sig, {
+        readonly: true,
+        view: 'graph',
+        min: 0,
+        max: 1,
+        interval: 33,
+        index: i++,
+      });
+    }
+
+    const mod = audioFolder.addFolder({ title: 'Modulation', expanded: true });
+    const targetOptions = { '—': '', ...audio.targets };
+    const sourceOptions = Object.fromEntries(AUDIO_SIGNALS.map((s) => [s, s]));
+    audio.slots.forEach((slot, n) => {
+      if (n > 0) mod.addBlade({ view: 'separator' });
+      mod.addBinding(slot, 'target', { label: `${n + 1} target`, options: targetOptions }).on('change', audio.onSlotChange);
+      mod.addBinding(slot, 'source', { label: 'source', options: sourceOptions }).on('change', audio.onSlotChange);
+      mod.addBinding(slot, 'amount', { label: 'amount', min: -1, max: 1, step: 0.01 }).on('change', audio.onSlotChange);
+    });
   }
 
   function syncModeFolders() {

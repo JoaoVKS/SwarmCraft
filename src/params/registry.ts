@@ -4,8 +4,9 @@
  *   - the UI control (panel.ts),
  *   - the WGSL `Params` uniform struct and its byte layout,
  *   - preset save/load (JSON).
- * Later: modulation slots (LFOs, audio bands, MIDI) and node-graph sockets
- * hang off the same definitions.
+ * Modulation (audio, later LFOs / MIDI) writes temporary values into
+ * `overrides`; they win in `num()` and `pack()` but never touch `values`, so
+ * sliders, presets and saves keep the unmodulated base value.
  */
 
 export type Color = { r: number; g: number; b: number };
@@ -40,6 +41,8 @@ const clone = (v: ParamValue): ParamValue =>
 
 export class ParamRegistry {
   readonly values: Record<string, ParamValue> = {};
+  /** Modulated values for numeric params, recomputed every frame. */
+  readonly overrides = new Map<string, number>();
   readonly byteSize: number;
   private readonly fields: Field[] = [];
   private readonly byKey = new Map<string, ParamDef>();
@@ -66,6 +69,8 @@ export class ParamRegistry {
   }
 
   num(key: string): number {
+    const o = this.overrides.get(key);
+    if (o !== undefined) return o;
     const v = this.values[key];
     if (typeof v === 'boolean') return v ? 1 : 0;
     if (typeof v === 'number') return v;
@@ -93,7 +98,7 @@ export class ParamRegistry {
         dst[i + 1] = c.g;
         dst[i + 2] = c.b;
       } else {
-        dst[i] = typeof v === 'boolean' ? (v ? 1 : 0) : (v as number);
+        dst[i] = this.overrides.get(f.key) ?? (typeof v === 'boolean' ? (v ? 1 : 0) : (v as number));
       }
     }
   }

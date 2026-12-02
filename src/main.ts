@@ -1,4 +1,6 @@
 import './style.css';
+import { AudioInput, FileAnalyzer, type AnalysisSettings } from './audio/analyzer';
+import { applyModulation, loadSlots, modulatable, newSlots } from './audio/modulation';
 import { OrbitCamera } from './camera';
 import { initGpu } from './gpu/device';
 import { Engine } from './gpu/engine';
@@ -13,6 +15,7 @@ import { createPanel } from './ui/panel';
 const STORAGE_KEY = 'swarmcraft.params.v1';
 /** Key used before the rename; read once so saved settings carry over. */
 const LEGACY_STORAGE_KEY = 'particles.params.v1';
+const MODS_KEY = 'swarmcraft.modulation.v1';
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const statsEl = document.getElementById('stats')!;
@@ -56,13 +59,35 @@ async function boot() {
 
   const camera = new OrbitCamera(canvas);
 
+  // ── Audio input + modulation slots ──
+  const audio = new AudioInput();
+  const audioState = { status: audio.status };
+  const slots = newSlots();
+  const analysisSettings = (): AnalysisSettings => ({
+    gain: registry.num('audioGain'),
+    attack: registry.num('audioAttack'),
+    release: registry.num('audioRelease'),
+    beatSensitivity: registry.num('beatSensitivity'),
+    beatDecay: registry.num('beatDecay'),
+  });
+  try {
+    loadSlots(slots, JSON.parse(localStorage.getItem(MODS_KEY) ?? '[]'), registry);
+  } catch {
+    /* ignore corrupt storage */
+  }
+
   let saveTimer = 0;
   const scheduleSave = () => {
     clearTimeout(saveTimer);
-    saveTimer = window.setTimeout(() => localStorage.setItem(STORAGE_KEY, JSON.stringify(registry.snapshot())), 300);
+    saveTimer = window.setTimeout(() => {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(registry.snapshot()));
+      localStorage.setItem(MODS_KEY, JSON.stringify(slots));
+    }, 300);
   };
 
+  /** Applies parameter values; a `modulation` entry (exported presets) replaces the slots. */
   const applyValues = (values: Record<string, unknown>, fromDefaults: boolean) => {
+    if ('modulation' in values) loadSlots(slots, values.modulation, registry);
     const changed = fromDefaults ? [...registry.resetToDefaults(), ...registry.apply(values)] : registry.apply(values);
     if (changed.some((k) => registry.def(k)?.respawn)) engine.respawn();
     panel.refresh();
@@ -126,12 +151,36 @@ async function boot() {
       }
     }
     const out = sink;
+
+    // Audio sync: modulation follows the loaded file from "Audio start", analysed
+    // at each simulation step's exact time. Otherwise (live audio is not
+    // reproducible) the render uses the unmodulated values.
+    let audioJob: Pick<Parameters<typeof renderSequence>[4], 'audio' | 'beforeStep'> = {};
+    if (registry.bool('outAudioSync')) {
+      const file = audio.file;
+      if (!file) {
+        showError('Sync to audio file: load a file first (Audio → Audio file…).');
+        return;
+      }
+      const start = registry.num('outAudioStart');
+      if (start >= file.buffer.duration) {
+        showError(`Audio start (${start.toFixed(2)} s) is past the end of ${file.name} (${file.buffer.duration.toFixed(2)} s).`);
+        return;
+      }
+      const analyzer = new FileAnalyzer(file.buffer);
+      audioJob = {
+        audio: { name: file.name, buffer: file.buffer, start },
+        beforeStep: (time, dt) => applyModulation(registry, slots, analyzer.at(start + time, dt, analysisSettings())),
+      };
+    }
     rendering = true;
+    registry.overrides.clear();
     renderControl.cancelled = false;
     const s = renderSettings(registry);
     renderText = `Render: starting ${s.label} @ ${s.fps} fps…`;
     try {
       await renderSequence(engine, camera, registry, canvas, {
+        ...audioJob,
         sink: out,
         control: renderControl,
         onProgress(p) {
@@ -149,12 +198,14 @@ async function boot() {
       console.error(e);
     } finally {
       rendering = false;
+      registry.overrides.clear();
     }
   }
 
   /** Applies a built-in preset on top of the defaults, including its camera framing. */
   function loadPreset(name: string) {
     const { camera: view, ...values } = PRESETS[name] ?? {};
+    // Presets without a `modulation` entry keep the current slots.
     applyValues(values, true);
     camera.reset(view);
     engine.respawn();
@@ -172,7 +223,8 @@ async function boot() {
       engine.respawn();
     },
     onExport() {
-      const blob = new Blob([JSON.stringify(registry.snapshot(), null, 2)], { type: 'application/json' });
+      const preset = { ...registry.snapshot(), modulation: slots };
+      const blob = new Blob([JSON.stringify(preset, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = `swarmcraft-preset-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
@@ -200,7 +252,50 @@ async function boot() {
     onCancelRender: () => {
       renderControl.cancelled = true;
     },
+    onMarkAudioStart() {
+      const pos = audio.filePosition;
+      if (pos === null) {
+        showError('Play an audio file first (Audio → Audio file…), then mark the start while it plays.');
+        return;
+      }
+      applyValues({ outAudioStart: Math.round(pos * 100) / 100 }, false);
+    },
+  }, {
+    state: audioState,
+    features: audio.features,
+    slots,
+    targets: Object.fromEntries(modulatable(registry).map((d) => [`${d.folder} · ${d.label}`, d.key])),
+    onMicrophone: () => void startAudio(() => audio.useMicrophone()),
+    onSystemAudio: () => void startAudio(() => audio.useSystemAudio()),
+    onFile() {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'audio/*';
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (file) void startAudio(() => audio.useFile(file));
+      };
+      input.click();
+    },
+    onStop() {
+      audio.stop();
+      audioState.status = audio.status;
+    },
+    onSlotChange: () => scheduleSave(),
   });
+
+  async function startAudio(start: () => Promise<void>) {
+    try {
+      await start();
+      showError(null);
+    } catch (e) {
+      // Dismissing a permission or share picker is not an error worth showing.
+      if (!(e instanceof DOMException && e.name === 'NotAllowedError')) {
+        showError(`Audio: ${e instanceof Error ? e.message : e}`);
+      }
+    }
+    audioState.status = audio.status;
+  }
 
   // Dev-only handle for poking at state from the console, e.g.
   //   __swarmcraft.set({ curlStrength: 0.5 })
@@ -211,6 +306,8 @@ async function boot() {
       camera,
       set: (values: Record<string, unknown>) => applyValues(values, false),
       preset: (name: string) => loadPreset(name),
+      audio,
+      slots,
       /** Render into the browser's private storage (no folder picker), for testing. */
       renderToOpfs: async (folder = 'render-test') => {
         const root = await navigator.storage.getDirectory();
@@ -254,6 +351,17 @@ async function boot() {
     }
     engine.setSize(w, h);
     engine.setCount(registry.num('count') * 1e6);
+
+    // With audio sync on, file playback loops the section the render will use.
+    audio.setSection(
+      registry.bool('outAudioSync') ? { start: registry.num('outAudioStart'), duration: registry.num('outSeconds') } : null,
+    );
+    if (audio.active) {
+      applyModulation(registry, slots, audio.update(dt, analysisSettings()));
+    } else if (registry.overrides.size) {
+      registry.overrides.clear();
+    }
+    audioState.status = audio.status;
 
     camera.update(dt, registry.num('autoRotate'));
     engine.frame(camera.matrices(w / h), dt);

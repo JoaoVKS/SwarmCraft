@@ -1,4 +1,4 @@
-// Packs particles into the .ptc cache layout (see blender/particles_cache_importer.py).
+// Packs particles into the .ptc cache layout (see blender/swarmcraft_cache_importer.py).
 // Every section is a run of u32 words; one thread writes one word, so 16-bit and
 // 8-bit fields that straddle particles need no cross-thread coordination.
 

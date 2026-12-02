@@ -52,15 +52,61 @@ fresh respawn at t = 0 with a fixed timestep, so the same settings reproduce the
 same frames. The live camera pose is the starting pose; Auto-rotate continues
 during the render. Needs Chrome/Edge (File System Access API).
 
+- **Image format:** PNG (8-bit, tonemapped like the preview), EXR (16-bit half
+  float, linear light, ZIP-compressed, exposure applied but no tonemap or
+  contrast, for grading in Resolve / Nuke / Blender), or both.
+- **Motion blur samples / Shutter:** each frame's shutter interval (Shutter =
+  fraction of the frame, 0.5 = 180°) is split into N sub-frame samples that
+  are simulated, rendered and averaged in linear light. 1 = off. Cost grows
+  roughly linearly with the sample count.
+
 Turn the sequence into a video with, for example:
 
 ```
 ffmpeg -framerate 30 -i frame_%05d.png -c:v libx264 -crf 16 -pix_fmt yuv420p out.mp4
 ```
 
+## Audio
+
+Panel → **Audio**: pick **Microphone**, **System / tab audio** (a share picker
+opens; tick "Share system audio" or "Share tab audio") or **Audio file…**
+(plays in a loop and you hear it). The analysis gives five signals in 0..1,
+shown as live meters:
+
+- **level** (overall loudness), **bass** (30–150 Hz), **mid** (150 Hz–2 kHz),
+  **treble** (2–12 kHz): each normalised against its own recent peak, so quiet
+  and loud music both use the full range, then smoothed by **Attack/Release**.
+- **beat**: jumps to 1 on a detected kick/onset and decays over **Beat decay**;
+  **Beat sensitivity** trades missed beats for false ones.
+
+**Modulation** has six slots: target parameter, source signal, amount. At full
+signal a slot moves its parameter by amount × the slider's range (negative
+amounts push the other way); slots on the same parameter add up. Sliders show
+the base value; presets and exported JSON store the base values plus the slots.
+
+### Audio-synced renders
+
+Load a file with **Audio file…**, then in the Render folder turn on **Sync to
+audio file** and set **Audio start (s)**: the point in the file where the
+render begins (frame 0). While sync is on, live playback loops exactly that
+section (Audio start → + Duration), so the preview shows what will render. To
+find a spot, turn sync off, let the file play, and press **Audio start =
+playback position** at the moment you want.
+
+During the render the file is analysed at every simulation step's exact time
+(same signals, envelopes and modulation slots as live), so the result is
+reproducible and in sync. Pre-roll follows the audio just before the start
+point. The section is written as `audio.wav` next to the frames:
+
+```
+ffmpeg -framerate 30 -i frame_%05d.png -i audio.wav -c:v libx264 -crf 16 -pix_fmt yuv420p -c:a aac -shortest out.mp4
+```
+
+Without sync, offline renders ignore live audio (they use the base values).
+
 ## Blender export
 
-Enable **Write Blender cache** in the Render folder (PNG frames can be turned
+Enable **Write Blender cache** in the Render folder (image frames can be turned
 off for cache-only exports). Options:
 
 - **Position format:** `16-bit quantized` (default; 6 bytes/particle, ~0.00003
@@ -116,6 +162,10 @@ src/
     splat.wgsl         Glow mode: additive fixed-point splatting (atomics)
     resolve.wgsl       Glow mode: accumulation → HDR
     present.wgsl       exposure, ACES tonemap, contrast, sRGB, dither
+    composite.wgsl     offline: linear accumulation (motion blur), EXR half packing
+  audio/analyzer.ts    audio input + band / envelope / onset analysis
+  audio/modulation.ts  modulation slots → registry overrides
+  render/              offline loop, PNG + EXR encoders, output sinks
 ```
 
 Adding a parameter = one line in `defs.ts`, then use `P.yourKey` in any shader.
@@ -124,7 +174,8 @@ Adding a parameter = one line in `defs.ts`, then use `P.yourKey` in any shader.
 
 1. ~~Spike: sim + lit/glow render + live params + benchmark~~
 2. ~~Bloom, depth of field (sprite bokeh), trails/ribbons~~
-3. Audio analysis (bands, envelope, onsets) → modulation slots on any param
-4. ~~Render mode: fixed timestep, 4K PNG sequence~~ (next: EXR, motion blur, Blender point-cache export)
+3. ~~Audio analysis (bands, envelope, onsets) → modulation slots on any param~~
+   and audio-synced offline renders from a file (next: LFOs, MIDI)
+4. ~~Render mode: fixed timestep, 4K PNG / EXR sequence, motion blur, Blender point-cache export~~
 5. Node graph UI over the same parameter registry
 6. Neighbor grid (true clumping / separation), then fire/smoke and glossy droplets

@@ -16,6 +16,10 @@ import type { GpuContext } from './device';
  *   Lit + DoF     gather blur hdrA -> hdrB (compute)
  *   bloom         downsample / upsample chain from the current HDR (compute)
  *   present       bloom + tonemap -> canvas (render)                 [6,7]
+ *
+ * Offline renders can instead composite each sub-frame sample (linear,
+ * exposure applied) into a float accumulation buffer, present from that
+ * buffer (motion blur), and read it back as half floats (EXR).
  */
 
 const WORKGROUP = 256;
@@ -32,6 +36,14 @@ export interface FrameOptions {
   simOnly?: boolean;
   /** Read the final image back to the CPU. */
   capture?: boolean;
+  /**
+   * Add this frame (linear, after bloom and exposure) into the accumulation
+   * buffer with `weight`; `reset` overwrites instead of adding.
+   */
+  accumulate?: { weight: number; reset: boolean };
+  /** 'live' (default) tonemaps the current HDR image, 'accum' tonemaps the
+   * accumulation buffer, 'none' skips presenting (intermediate samples). */
+  present?: 'live' | 'accum' | 'none';
 }
 
 export interface GpuTimings {
@@ -77,6 +89,16 @@ interface Pipelines {
   bloomDownFirst: GPUComputePipeline;
   bloomDown: GPUComputePipeline;
   bloomUp: GPUComputePipeline;
+  composite: GPUComputePipeline;
+  packHalf: GPUComputePipeline;
+  presentAccum: GPURenderPipeline;
+}
+
+interface AccumGroups {
+  /** Index 0 reads hdrA, index 1 reads hdrB. */
+  composite: [GPUBindGroup, GPUBindGroup];
+  present: GPUBindGroup;
+  pack?: GPUBindGroup;
 }
 
 interface BindGroups {
@@ -118,7 +140,8 @@ export class Engine {
   private readonly frameU32 = new Uint32Array(this.frameData);
 
   private readonly bgl: Record<
-    'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom',
+    | 'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom'
+    | 'composite' | 'pack' | 'presentAccum',
     GPUBindGroupLayout
   >;
   private readonly linearSampler: GPUSampler;
@@ -133,6 +156,11 @@ export class Engine {
   private readonly exportParams: GPUBuffer;
   private readonly bboxBuf: GPUBuffer;
   private exportOut?: GPUBuffer;
+  /** Offline compositing: linear float accumulation (vec4f per pixel), lazily allocated. */
+  private acc?: GPUBuffer;
+  private halfOut?: GPUBuffer;
+  private readonly compositeBuf: GPUBuffer;
+  private accGroups: AccumGroups | null = null;
   private pipes: Pipelines | null = null;
   private groups: BindGroups | null = null;
 
@@ -248,7 +276,30 @@ export class Engine {
         label: 'export',
         entries: [uniform(0, C), storage(1, C, 'storage'), storage(2, C, 'storage')],
       }),
+      composite: d.createBindGroupLayout({
+        label: 'composite',
+        entries: [
+          { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 1, visibility: C, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: C, sampler: { type: 'filtering' } },
+          storage(3, C, 'storage'),
+          uniform(4, C),
+        ],
+      }),
+      pack: d.createBindGroupLayout({
+        label: 'pack',
+        entries: [storage(3, C, 'storage'), uniform(4, C), storage(5, C, 'storage')],
+      }),
+      presentAccum: d.createBindGroupLayout({
+        label: 'presentAccum',
+        entries: [storage(3, Fr, 'read-only-storage')],
+      }),
     };
+    this.compositeBuf = d.createBuffer({
+      label: 'composite',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
 
     this.linearSampler = d.createSampler({
       magFilter: 'linear',
@@ -365,6 +416,7 @@ export class Engine {
       const bokehModule = await moduleFor('bokeh', src.bokeh);
       const trailDrawModule = await moduleFor('trailDraw', src.trailDraw);
       const bloomModule = await moduleFor('bloom', src.bloom);
+      const compositeModule = await moduleFor('composite', src.composite);
       const bloomLayout = layout(b.draw, b.bloom);
       const bloomEntry = (entryPoint: string) =>
         d.createComputePipelineAsync({
@@ -393,11 +445,30 @@ export class Engine {
         bloomEntry('downRest'),
         bloomEntry('up'),
       ]);
+      const [composite, packHalf, presentAccum] = await Promise.all([
+        d.createComputePipelineAsync({
+          label: 'composite',
+          layout: layout(b.draw, b.composite),
+          compute: { module: compositeModule, entryPoint: 'composite' },
+        }),
+        d.createComputePipelineAsync({
+          label: 'packHalf',
+          layout: layout(b.draw, b.pack),
+          compute: { module: compositeModule, entryPoint: 'packHalf' },
+        }),
+        d.createRenderPipelineAsync({
+          label: 'presentAccum',
+          layout: layout(b.draw, b.presentAccum),
+          vertex: { module: presentModule, entryPoint: 'vs' },
+          fragment: { module: presentModule, entryPoint: 'fsAccum', targets: [{ format: this.format }] },
+          primitive: { topology: 'triangle-list' },
+        }),
+      ]);
 
       if (errors.length) return errors.join('\n');
       this.pipes = {
         init, simulate, shade, splat, resolve, lit, present, bounds, packPos, packColor, packVel, packAge,
-        bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp,
+        bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum,
       };
       return null;
     } catch (e) {
@@ -460,6 +531,7 @@ export class Engine {
       t?.destroy();
     }
     this.accum?.destroy();
+    this.releaseAccumulation();
     const d = this.device;
     const size = { width: w, height: h };
     const RA = GPUTextureUsage.RENDER_ATTACHMENT;
@@ -701,6 +773,94 @@ export class Engine {
     return file;
   }
 
+  /** Frees the offline compositing buffers (they are large at 4K). */
+  releaseAccumulation(): void {
+    this.acc?.destroy();
+    this.halfOut?.destroy();
+    this.acc = undefined;
+    this.halfOut = undefined;
+    this.accGroups = null;
+  }
+
+  private ensureAccumulation(): AccumGroups {
+    if (this.accGroups && this.acc) return this.accGroups;
+    const d = this.device;
+    this.acc?.destroy();
+    this.acc = d.createBuffer({
+      label: 'compositeAcc',
+      size: this.width * this.height * 16,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    const bloomOut = this.bloomUp[0] ?? this.bloomDown[0];
+    const composite = [this.hdr!, this.hdrB!].map((h) =>
+      d.createBindGroup({
+        layout: this.bgl.composite,
+        entries: [
+          { binding: 0, resource: h.createView() },
+          { binding: 1, resource: bloomOut.createView() },
+          { binding: 2, resource: this.linearSampler },
+          { binding: 3, resource: { buffer: this.acc! } },
+          { binding: 4, resource: { buffer: this.compositeBuf } },
+        ],
+      }),
+    ) as [GPUBindGroup, GPUBindGroup];
+    const present = d.createBindGroup({
+      layout: this.bgl.presentAccum,
+      entries: [{ binding: 3, resource: { buffer: this.acc } }],
+    });
+    this.accGroups = { composite, present };
+    return this.accGroups;
+  }
+
+  private writeComposite(weight: number, reset: boolean): void {
+    const data = new ArrayBuffer(16);
+    new Float32Array(data, 0, 1)[0] = weight;
+    new Uint32Array(data, 4, 3).set([reset ? 1 : 0, this.width, this.height]);
+    this.device.queue.writeBuffer(this.compositeBuf, 0, data);
+  }
+
+  /**
+   * Reads the accumulation buffer back as half floats in uncompressed-EXR
+   * scanline order (per line: all B, all G, all R). Call after a frame() that
+   * accumulated; queue order makes it see that frame.
+   */
+  async readHalf(): Promise<Uint8Array> {
+    if (!this.pipes || !this.acc) throw new Error('Nothing accumulated yet');
+    const d = this.device;
+    const groups = (this.groups ??= this.buildGroups());
+    const accG = this.ensureAccumulation();
+    const halves = 3 * this.width * this.height;
+    const bytes = Math.ceil(halves / 2) * 4;
+    if (!this.halfOut || this.halfOut.size < bytes) {
+      this.halfOut?.destroy();
+      this.halfOut = d.createBuffer({ label: 'halfOut', size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      accG.pack = undefined;
+    }
+    accG.pack ??= d.createBindGroup({
+      layout: this.bgl.pack,
+      entries: [
+        { binding: 3, resource: { buffer: this.acc } },
+        { binding: 4, resource: { buffer: this.compositeBuf } },
+        { binding: 5, resource: { buffer: this.halfOut } },
+      ],
+    });
+    const enc = d.createCommandEncoder({ label: 'packHalf' });
+    const pass = enc.beginComputePass({ label: 'packHalf' });
+    pass.setPipeline(this.pipes.packHalf);
+    pass.setBindGroup(0, groups.draw);
+    pass.setBindGroup(1, accG.pack);
+    this.dispatchThreads(pass, bytes / 4);
+    pass.end();
+    const read = d.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    enc.copyBufferToBuffer(this.halfOut, 0, read, 0, bytes);
+    d.queue.submit([enc.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const out = new Uint8Array(read.getMappedRange().slice(0, halves * 2));
+    read.unmap();
+    read.destroy();
+    return out;
+  }
+
   private tsWrites(begin: number) {
     return this.querySet
       ? { querySet: this.querySet, beginningOfPassWriteIndex: begin, endOfPassWriteIndex: begin + 1 }
@@ -880,7 +1040,26 @@ export class Engine {
       pass.end();
     }
 
+    // ── Offline compositing (motion-blur samples / EXR source) ──
+    if (opts.accumulate) {
+      const accG = this.ensureAccumulation();
+      this.writeComposite(opts.accumulate.weight, opts.accumulate.reset);
+      const pass = enc.beginComputePass({ label: 'composite' });
+      pass.setPipeline(pipes.composite);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, accG.composite[current]);
+      pass.dispatchWorkgroups(tilesX, tilesY);
+      pass.end();
+    }
+
     // ── Present ──
+    const presentMode = opts.present ?? 'live';
+    if (presentMode === 'none') {
+      d.queue.submit([enc.finish()]);
+      this.simTime += simDt;
+      this.frameIndex++;
+      return null;
+    }
     const canvasTex = this.ctx.getCurrentTexture();
     {
       const pass = enc.beginRenderPass({
@@ -890,9 +1069,14 @@ export class Engine {
         ],
         timestampWrites: this.tsWrites(6),
       });
-      pass.setPipeline(pipes.present);
       pass.setBindGroup(0, groups.draw);
-      pass.setBindGroup(1, groups.present[current]);
+      if (presentMode === 'accum') {
+        pass.setPipeline(pipes.presentAccum);
+        pass.setBindGroup(1, this.ensureAccumulation().present);
+      } else {
+        pass.setPipeline(pipes.present);
+        pass.setBindGroup(1, groups.present[current]);
+      }
       pass.draw(3);
       pass.end();
     }

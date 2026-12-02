@@ -14,6 +14,7 @@ import dof from './dof.wgsl?raw';
 import bokeh from './bokeh.wgsl?raw';
 import trailRecord from './trailRecord.wgsl?raw';
 import trailDraw from './trailDraw.wgsl?raw';
+import composite from './composite.wgsl?raw';
 
 export interface ShaderSources {
   common: string;
@@ -30,6 +31,7 @@ export interface ShaderSources {
   bokeh: string;
   trailRecord: string;
   trailDraw: string;
+  composite: string;
 }
 
 export const shaderSources: ShaderSources = {
@@ -47,4 +49,5 @@ export const shaderSources: ShaderSources = {
   bokeh,
   trailRecord,
   trailDraw,
+  composite,
 };
