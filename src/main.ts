@@ -10,7 +10,9 @@ import { devServerSink, directorySink, type OutputSink } from './render/sink';
 import { shaderSources } from './shaders/index';
 import { createPanel } from './ui/panel';
 
-const STORAGE_KEY = 'particles.params.v1';
+const STORAGE_KEY = 'swarmcraft.params.v1';
+/** Key used before the rename; read once so saved settings carry over. */
+const LEGACY_STORAGE_KEY = 'particles.params.v1';
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const statsEl = document.getElementById('stats')!;
@@ -32,7 +34,7 @@ async function boot() {
 
   const registry = new ParamRegistry(PARAM_DEFS);
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
     if (saved) registry.apply(JSON.parse(saved));
   } catch {
     /* ignore corrupt storage */
@@ -48,7 +50,7 @@ async function boot() {
       if (!mod) return;
       const err = await engine.buildPipelines(mod.shaderSources as typeof shaderSources);
       showError(err);
-      if (!err) console.info('[particles] shaders reloaded');
+      if (!err) console.info('[swarmcraft] shaders reloaded');
     });
   }
 
@@ -173,7 +175,7 @@ async function boot() {
       const blob = new Blob([JSON.stringify(registry.snapshot(), null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `particles-preset-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
+      a.download = `swarmcraft-preset-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
       a.click();
       URL.revokeObjectURL(a.href);
     },
@@ -201,9 +203,9 @@ async function boot() {
   });
 
   // Dev-only handle for poking at state from the console, e.g.
-  //   __particles.set({ curlStrength: 0.5 })
+  //   __swarmcraft.set({ curlStrength: 0.5 })
   if (import.meta.env.DEV) {
-    (window as unknown as Record<string, unknown>).__particles = {
+    (window as unknown as Record<string, unknown>).__swarmcraft = {
       registry,
       engine,
       camera,

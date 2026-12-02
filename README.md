@@ -1,4 +1,4 @@
-# Particles
+# SwarmCraft
 
 Real-time GPU particle simulation instrument, built on WebGPU + TypeScript.
 Everything (simulation and rendering) runs in WGSL compute/render shaders;
@@ -73,12 +73,12 @@ Output: `cache/particles_NNNNN.ptc` per frame + `cache/cache.json` (fps, size,
 per-frame camera).
 
 In Blender (4.2+, tested on 5.3): Edit → Preferences → Add-ons → Install from
-Disk → `blender/particles_cache_importer.py`, then File → Import → Particles
+Disk → `blender/swarmcraft_cache_importer.py`, then File → Import → SwarmCraft
 Cache → pick `cache.json`. You get an animated point cloud (Geometry Nodes
 "Points" modifier with a radius input, material reading the `Col` attribute),
 a camera matching the app's, and fps/resolution/frame range set to match.
 
-Time controls live in Object properties → **Particles Cache** (every control
+Time controls live in Object properties → **SwarmCraft Cache** (every control
 can be keyframed):
 
 - **Time: Follow timeline** plays the cache with the timeline, scaled by

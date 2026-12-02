@@ -1,5 +1,5 @@
 {
-  "name": "particles",
+  "name": "swarmcraft",
   "version": "0.1.0",
   "description": "Real-time GPU particle simulation instrument (WebGPU)",
   "private": true,

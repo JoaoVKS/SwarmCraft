@@ -1,12 +1,12 @@
 """
-Particles Cache Importer: loads a cache written by the Particles app
+SwarmCraft Cache Importer: loads a cache written by the SwarmCraft app
 (Render -> "Write Blender cache") as an animated point cloud.
 
 Install: Edit > Preferences > Add-ons > Install from Disk... > this file.
-Use:     File > Import > Particles Cache (cache.json)
+Use:     File > Import > SwarmCraft Cache (cache.json)
 
 What you get:
-  * "ParticlesCache" mesh object whose vertices are replaced from
+  * "SwarmCraftCache" mesh object whose vertices are replaced from
     cache/particles_NNNNN.ptc on every frame change (numpy, fast).
   * Geometry Nodes modifier "Points": Mesh to Points (radius exposed on the
     modifier) + material. Cycles and EEVEE render the points as spheres.
@@ -14,7 +14,7 @@ What you get:
     (whichever were exported). The material reads "Col".
   * Optionally a camera animated to match the app's camera, and the scene's
     fps / resolution / frame range set to match the render.
-  * Time controls (Object properties > "Particles Cache"), all keyframable:
+  * Time controls (Object properties > "SwarmCraft Cache"), all keyframable:
     Speed / Offset (follow the timeline), or Manual mode where you keyframe
     "Cache frame" directly; Hold / Loop / Ping-pong over a frame range; and
     interpolation between cache frames for slow motion.
@@ -23,12 +23,12 @@ The app is Y-up; the object is rotated +90 degrees on X so it is Z-up in Blender
 """
 
 bl_info = {
-    "name": "Particles Cache Importer",
-    "author": "Particles",
+    "name": "SwarmCraft Cache Importer",
+    "author": "SwarmCraft",
     "version": (0, 2, 0),
     "blender": (4, 2, 0),
-    "location": "File > Import > Particles Cache (.json)",
-    "description": "Import animated point caches written by the Particles app",
+    "location": "File > Import > SwarmCraft Cache (.json)",
+    "description": "Import animated point caches written by the SwarmCraft app",
     "category": "Import-Export",
 }
 
@@ -284,7 +284,7 @@ def _on_frame_change(scene, depsgraph=None):
             try:
                 update_object(obj, _scene_time(scene))
             except Exception as e:  # keep playback alive if one frame is bad
-                print(f"[particles cache] {obj.name}: {e}")
+                print(f"[swarmcraft cache] {obj.name}: {e}")
 
 
 @persistent
@@ -302,10 +302,10 @@ def _on_setting_changed(self, context):
     try:
         update_object(obj, _scene_time(context.scene))
     except Exception as e:
-        print(f"[particles cache] {obj.name}: {e}")
+        print(f"[swarmcraft cache] {obj.name}: {e}")
 
 
-class ParticlesCacheSettings(bpy.types.PropertyGroup):
+class SwarmCraftCacheSettings(bpy.types.PropertyGroup):
     time_mode: EnumProperty(
         name="Time",
         description="How the scene frame picks which cache frame is shown",
@@ -371,8 +371,8 @@ class ParticlesCacheSettings(bpy.types.PropertyGroup):
     )
 
 
-class OBJECT_PT_particles_cache(bpy.types.Panel):
-    bl_label = "Particles Cache"
+class OBJECT_PT_swarmcraft_cache(bpy.types.Panel):
+    bl_label = "SwarmCraft Cache"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
     bl_context = "object"
@@ -419,7 +419,7 @@ class OBJECT_PT_particles_cache(bpy.types.Panel):
                     break
 
 
-_CLASSES = (ParticlesCacheSettings, OBJECT_PT_particles_cache)
+_CLASSES = (SwarmCraftCacheSettings, OBJECT_PT_swarmcraft_cache)
 
 
 # ── Scene setup ───────────────────────────────────────────────────────────────
@@ -472,11 +472,11 @@ def _make_camera(context, meta, start):
     track = cam_meta.get("frames") or []
     if not track:
         return None
-    data = bpy.data.cameras.new("ParticlesCamera")
+    data = bpy.data.cameras.new("SwarmCraftCamera")
     data.sensor_fit = "VERTICAL"
     data.angle_y = math.radians(cam_meta.get("fovYDegrees", 40.0))
     data.clip_start = 0.02
-    cam = bpy.data.objects.new("ParticlesCamera", data)
+    cam = bpy.data.objects.new("SwarmCraftCamera", data)
     context.collection.objects.link(cam)
     cam.rotation_mode = "QUATERNION"
     prev = None
@@ -495,11 +495,11 @@ def _make_camera(context, meta, start):
     return cam
 
 
-class IMPORT_OT_particles_cache(bpy.types.Operator, ImportHelper):
-    """Import an animated particle cache written by the Particles app"""
+class IMPORT_OT_swarmcraft_cache(bpy.types.Operator, ImportHelper):
+    """Import an animated particle cache written by the SwarmCraft app"""
 
-    bl_idname = "import_scene.particles_cache"
-    bl_label = "Import Particles Cache"
+    bl_idname = "import_scene.swarmcraft_cache"
+    bl_label = "Import SwarmCraft Cache"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = ".json"
@@ -524,7 +524,7 @@ class IMPORT_OT_particles_cache(bpy.types.Operator, ImportHelper):
         with open(self.filepath, "r", encoding="utf-8") as f:
             meta = json.load(f)
         if meta.get("format") != "particles-ptc":
-            self.report({"ERROR"}, "Not a Particles cache.json")
+            self.report({"ERROR"}, "Not a SwarmCraft cache.json")
             return {"CANCELLED"}
 
         scene = context.scene
@@ -536,16 +536,16 @@ class IMPORT_OT_particles_cache(bpy.types.Operator, ImportHelper):
         except ValueError:
             pass  # different drive than the .blend: keep absolute
 
-        mesh = bpy.data.meshes.new("ParticlesCache")
-        obj = bpy.data.objects.new("ParticlesCache", mesh)
+        mesh = bpy.data.meshes.new("SwarmCraftCache")
+        obj = bpy.data.objects.new("SwarmCraftCache", mesh)
         context.collection.objects.link(obj)
         obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)  # Y-up -> Z-up
         obj[PROP_DIR] = cache_dir
         obj[PROP_FRAMES] = frames
         obj[PROP_START] = start
 
-        material = _make_material("ParticlesCache")
-        group, radius_id = _make_points_group("ParticlesCachePoints", material, self.point_radius)
+        material = _make_material("SwarmCraftCache")
+        group, radius_id = _make_points_group("SwarmCraftPoints", material, self.point_radius)
         mod = obj.modifiers.new("Points", "NODES")
         mod.node_group = group
         try:
@@ -574,14 +574,14 @@ class IMPORT_OT_particles_cache(bpy.types.Operator, ImportHelper):
 
 
 def _menu_import(self, _context):
-    self.layout.operator(IMPORT_OT_particles_cache.bl_idname, text="Particles Cache (.json)")
+    self.layout.operator(IMPORT_OT_swarmcraft_cache.bl_idname, text="SwarmCraft Cache (.json)")
 
 
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
-    bpy.types.Object.ptc = PointerProperty(type=ParticlesCacheSettings)
-    bpy.utils.register_class(IMPORT_OT_particles_cache)
+    bpy.types.Object.ptc = PointerProperty(type=SwarmCraftCacheSettings)
+    bpy.utils.register_class(IMPORT_OT_swarmcraft_cache)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import)
     if _on_frame_change not in bpy.app.handlers.frame_change_pre:
         bpy.app.handlers.frame_change_pre.append(_on_frame_change)
@@ -594,7 +594,7 @@ def unregister():
         if fn in handlers:
             handlers.remove(fn)
     bpy.types.TOPBAR_MT_file_import.remove(_menu_import)
-    bpy.utils.unregister_class(IMPORT_OT_particles_cache)
+    bpy.utils.unregister_class(IMPORT_OT_swarmcraft_cache)
     del bpy.types.Object.ptc
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
