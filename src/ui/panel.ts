@@ -42,6 +42,8 @@ export interface AudioPanel {
 
 export interface Panel {
   refresh(): void;
+  /** Shows `name` in the Preset selector ('' = "—", edited since the last preset). */
+  setPreset(name: string): void;
   /** Marks the sliders of parameters the node graph currently drives. */
   setDriven(keys: ReadonlySet<string>): void;
 }
@@ -71,13 +73,26 @@ export function createPanel(
   const pane = new Pane({ container, title: 'SwarmCraft' });
 
   const top = pane.addFolder({ title: 'Session' });
-  const presetState = { preset: presets[0] };
+  // Shows the preset last loaded, or "—" once anything was edited (or at
+  // startup: the saved session is not necessarily a built-in look). Going back
+  // to "—" is what lets the same preset be picked again to reapply it.
+  const presetState = { preset: '' };
+  let syncingPreset = false;
   const presetApi = top
     .addBinding(presetState, 'preset', {
       label: 'Preset',
-      options: Object.fromEntries(presets.map((p) => [p, p])),
+      options: { '—': '', ...Object.fromEntries(presets.map((p) => [p, p])) },
     })
-    .on('change', (ev) => hooks.onPreset(ev.value));
+    .on('change', (ev) => {
+      if (!syncingPreset && ev.value) hooks.onPreset(ev.value);
+    });
+  const setPreset = (name: string) => {
+    if (presetState.preset === name) return;
+    presetState.preset = name;
+    syncingPreset = true;
+    presetApi.refresh();
+    syncingPreset = false;
+  };
   tip(presetApi, 'Built-in looks. Loading one replaces the slider values and camera; the node graph is kept.');
   tip(top.addButton({ title: 'Node editor' }).on('click', () => hooks.onToggleNodes()), 'Open the node editor: drive parameters with nodes (LFOs, audio, math…). The sliders keep working.');
   tip(top.addButton({ title: 'Respawn particles' }).on('click', () => hooks.onRespawn()), 'Send every particle back to its spawn position.');
@@ -86,6 +101,8 @@ export function createPanel(
   tip(top.addButton({ title: 'Import preset JSON' }).on('click', () => hooks.onImport()), 'Load a preset JSON exported earlier.');
   tip(top.addButton({ title: 'Run benchmark' }).on('click', () => hooks.onBenchmark()), 'Measure GPU time from 0.5M to 30M particles in the current render mode (takes ~30 s).');
 
+  /** True while pane.refresh() pushes values in (not a user edit). */
+  let refreshing = false;
   const folders = new Map<string, ReturnType<typeof pane.addFolder>>();
   const bindings = new Map<string, { label: string | null | undefined }>();
   for (const def of registry.defs) {
@@ -106,6 +123,8 @@ export function createPanel(
       opts.color = { type: 'float' };
     }
     const binding = folder.addBinding(registry.values, def.key, opts).on('change', () => {
+      // Slider edits (not refreshes after a preset load) make the look "custom".
+      if (!refreshing) setPreset('');
       hooks.onParamChange(def);
       if (def.key === 'renderMode') syncModeFolders();
     });
@@ -124,8 +143,8 @@ export function createPanel(
       'The loaded 3D file used by the "Mesh surface" / "Mesh vertices" spawn shapes. You can also drop a file onto the window.',
     );
     tip(
-      simFolder.addButton({ title: 'Load mesh… (FBX, OBJ, glTF, STL, PLY, DAE, 3MF)', index: at + 1 }).on('click', () => hooks.onLoadMesh()),
-      'Open a 3D file. Particles spawn on its surface and the rest spring holds them in its shape.',
+      simFolder.addButton({ title: 'Load mesh…', index: at + 1 }).on('click', () => hooks.onLoadMesh()),
+      'Open a 3D file (FBX, OBJ, glTF/GLB, STL, PLY, DAE, 3MF) or drop one onto the window. Particles spawn on its surface and the rest spring holds them in its shape.',
     );
     tip(
       simFolder.addButton({ title: 'Clear mesh', index: at + 2 }).on('click', () => hooks.onClearMesh()),
@@ -198,9 +217,15 @@ export function createPanel(
   let driven = new Set<string>();
   return {
     refresh() {
-      pane.refresh();
+      refreshing = true;
+      try {
+        pane.refresh();
+      } finally {
+        refreshing = false;
+      }
       syncModeFolders();
     },
+    setPreset,
     setDriven(keys) {
       if (keys.size === driven.size && [...keys].every((k) => driven.has(k))) return;
       for (const k of new Set([...driven, ...keys])) {

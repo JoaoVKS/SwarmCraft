@@ -3,7 +3,7 @@ import { PARAM_HINTS } from '../params/hints';
 import { nodeHint, socketHint } from './hints';
 import type { Color, ParamDef, ParamRegistry } from '../params/registry';
 import type { NodeGraph } from './graph';
-import { FOLDER_NODE_TYPES, NODE_TYPES, NODE_TYPE, drivable, nodeTitle, type GraphNode, type NodeCategory, type Rgb, type SettingDef, type SocketDef, type Value } from './types';
+import { FOLDER_NODE_TYPES, NODE_TYPES, NODE_TYPE, convert, drivable, nodeTitle, type GraphNode, type NodeCategory, type Rgb, type SettingDef, type SocketDef, type Value } from './types';
 
 /**
  * DOM node editor for NodeGraph: nodes are absolutely positioned divs inside a
@@ -75,6 +75,20 @@ const toHex = (c: Rgb) =>
 const fromHex = (s: string): Rgb => [1, 3, 5].map((i) => parseInt(s.slice(i, i + 2), 16) / 255) as Rgb;
 const cssColor = (c: Rgb) => toHex(c);
 
+/** Shows a number or a color swatch in a readout span, writing the DOM only on change. */
+function readoutSetter(el: HTMLElement): (v: Value | undefined, show?: (n: number) => string) => void {
+  let last = '';
+  return (v, show = fmt) => {
+    const key = v === undefined ? '' : typeof v === 'number' ? `n${show(v)}` : `c${cssColor(v)}`;
+    if (key === last) return;
+    last = key;
+    const swatch = key.startsWith('c');
+    el.classList.toggle('ne-swatch', swatch);
+    el.textContent = key.startsWith('n') ? key.slice(1) : '';
+    el.style.background = swatch ? key.slice(1) : '';
+  };
+}
+
 /** Blender-style number field: drag sideways to scrub (Shift = fine), click to type. */
 function dragNumber(
   label: string,
@@ -90,9 +104,13 @@ function dragNumber(
   let editing = false;
   const step = o.step ?? 0.01;
 
+  // Polled ~12×/s for every field: only touch the DOM when the value changed.
+  let shown: number | undefined;
   const update = () => {
     if (editing) return;
     const v = get();
+    if (v === shown) return;
+    shown = v;
     val.textContent = step >= 1 && Number.isInteger(v) ? String(v) : fmt(v);
     if (o.min !== undefined && o.max !== undefined && o.max > o.min) {
       const t = Math.min(1, Math.max(0, (v - o.min) / (o.max - o.min)));
@@ -146,6 +164,7 @@ function dragNumber(
       const v = Number(input.value.replace(',', '.'));
       if (commit && Number.isFinite(v)) set(clampV(v));
       input.replaceWith(val);
+      shown = undefined;
       update();
     };
     input.addEventListener('keydown', (ev) => {
@@ -266,7 +285,11 @@ export class NodeEditor {
     this.root.addEventListener('pointerleave', () => (this.hovered = false));
     window.addEventListener('pointermove', (e) => (this.lastPointer = { x: e.clientX, y: e.clientY }), { passive: true });
     window.addEventListener('keydown', (e) => this.onKey(e));
-    window.addEventListener('resize', () => this.drawLinks());
+    window.addEventListener('resize', () => {
+      // Keep a docked editor inside a window that got smaller.
+      const hv = parseFloat(document.body.style.getPropertyValue('--ne-h'));
+      if (Number.isFinite(hv)) this.setHeight(hv);
+    });
     this.rebuild();
 
     try {
@@ -400,19 +423,8 @@ export class NodeEditor {
       const readout = h('span', 'ne-readout');
       row.append(readout, h('span', 'ne-label', s.label), this.socket(n, s, 'out'));
       el.append(row);
-      view.readouts.push(() => {
-        const v = this.graph.outputs.get(n.id)?.[s.key];
-        if (v === undefined) {
-          readout.textContent = '';
-          readout.style.background = '';
-        } else if (typeof v === 'number') {
-          readout.textContent = fmt(v);
-        } else {
-          readout.textContent = '';
-          readout.classList.add('ne-swatch');
-          readout.style.background = cssColor(v);
-        }
-      });
+      const show = readoutSetter(readout);
+      view.readouts.push(() => show(this.graph.outputs.get(n.id)?.[s.key]));
     }
     if (t.status) {
       const line = h('div', 'ne-row ne-status');
@@ -536,13 +548,11 @@ export class NodeEditor {
       const readout = h('span', 'ne-readout');
       row.classList.add('ne-linked');
       row.append(h('span', 'ne-label', s.label), readout);
+      const show = readoutSetter(readout);
+      // Show what the input actually receives: converted to its type, clamped like the parameter.
       view.readouts.push(() => {
         const v = this.graph.outputs.get(link.from)?.[link.out];
-        if (typeof v === 'number') readout.textContent = fmt(s.type === 'color' ? v : this.clampTo(s, v));
-        else if (v) {
-          readout.classList.add('ne-swatch');
-          readout.style.background = cssColor(v);
-        }
+        show(v === undefined ? undefined : convert(v, s.type), (x) => fmt(this.clampTo(s, x)));
       });
       return row;
     }
@@ -662,7 +672,22 @@ export class NodeEditor {
     return `M${a.x},${a.y} C${a.x + d},${a.y} ${b.x - d},${b.y} ${b.x},${b.y}`;
   }
 
+  private linksQueued = 0;
+
+  /** Redraws links at most once per animation frame (node drags fire many moves per frame). */
+  private scheduleLinks(): void {
+    if (this.linksQueued) return;
+    this.linksQueued = requestAnimationFrame(() => {
+      this.linksQueued = 0;
+      this.drawLinks();
+    });
+  }
+
   private drawLinks(): void {
+    if (this.linksQueued) {
+      cancelAnimationFrame(this.linksQueued);
+      this.linksQueued = 0;
+    }
     this.svg.replaceChildren();
     for (const l of this.graph.data.links) {
       const a = this.socketPos(l.from, l.out, 'out');
@@ -741,8 +766,8 @@ export class NodeEditor {
         v.x = mx - ((mx - v.x) * z) / v.zoom;
         v.y = my - ((my - v.y) * z) / v.zoom;
         v.zoom = z;
+        // Links live inside the transformed world: no redraw needed.
         this.applyView();
-        this.drawLinks();
         this.hooks.onChange();
       },
       { passive: false },
@@ -813,9 +838,12 @@ export class NodeEditor {
         n.y = Math.round(ny + p.y - p0.y);
         el.style.left = `${n.x}px`;
         el.style.top = `${n.y}px`;
-        this.drawLinks();
+        this.scheduleLinks();
       },
-      () => this.hooks.onChange(),
+      () => {
+        this.drawLinks();
+        this.hooks.onChange();
+      },
     );
   }
 
@@ -866,17 +894,16 @@ export class NodeEditor {
       grip.setPointerCapture(e.pointerId);
       const y0 = e.clientY;
       const h0 = this.root.getBoundingClientRect().height;
-      const move = (ev: PointerEvent) => {
-        this.setHeight(h0 + y0 - ev.clientY);
-        this.drawLinks();
-      };
+      const move = (ev: PointerEvent) => this.setHeight(h0 + y0 - ev.clientY);
       const up = () => {
         grip.removeEventListener('pointermove', move);
         grip.removeEventListener('pointerup', up);
+        grip.removeEventListener('pointercancel', up);
         this.saveUi();
       };
       grip.addEventListener('pointermove', move);
       grip.addEventListener('pointerup', up);
+      grip.addEventListener('pointercancel', up);
     });
   }
 

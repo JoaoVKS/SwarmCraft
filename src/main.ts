@@ -65,7 +65,8 @@ async function boot() {
   const camera = new OrbitCamera(canvas);
 
   // ── Loaded 3D mesh (spawn shapes "Mesh surface" / "Mesh vertices") ──
-  const meshState = { status: 'none (Load mesh… or drop a file)' };
+  const NO_MESH = 'none';
+  const meshState = { status: NO_MESH };
   /**
    * Parses and uploads a 3D file. `select` switches the spawn shape to the
    * mesh (not done when restoring the last file on startup).
@@ -101,7 +102,7 @@ async function boot() {
   }
   function clearMesh() {
     engine.setMesh(null);
-    meshState.status = 'none (Load mesh… or drop a file)';
+    meshState.status = NO_MESH;
     void clearMeshFile();
   }
   loadMeshFile()
@@ -158,6 +159,8 @@ async function boot() {
     const changed = fromDefaults ? [...registry.resetToDefaults(), ...registry.apply(values)] : registry.apply(values);
     if (changed.some((k) => registry.def(k)?.respawn)) engine.respawn();
     panel.refresh();
+    // Anything applied outside a preset load is an edit (loadPreset sets the name after).
+    if (changed.length) panel.setPreset('');
     scheduleSave();
   };
 
@@ -283,10 +286,13 @@ async function boot() {
 
   /** Applies a built-in preset on top of the defaults, including its camera framing. */
   function loadPreset(name: string) {
-    const { camera: view, ...values } = PRESETS[name] ?? {};
+    const preset = PRESETS[name];
+    if (!preset) return; // never fall through to a silent "reset to defaults"
+    const { camera: view, ...values } = preset;
     // Presets without a `modulation` entry keep the current slots. The mesh up
     // axis belongs to the loaded file, not to a look, so it is kept too.
     applyValues({ meshUpAxis: registry.values.meshUpAxis, ...values }, true);
+    panel.setPreset(name);
     camera.reset(view);
     engine.respawn();
   }
@@ -309,7 +315,8 @@ async function boot() {
       a.href = URL.createObjectURL(blob);
       a.download = `swarmcraft-preset-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
       a.click();
-      URL.revokeObjectURL(a.href);
+      // Revoking right away can cancel the download in some browsers.
+      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
     },
     onImport() {
       const input = document.createElement('input');
@@ -391,6 +398,7 @@ async function boot() {
     onParamEdit(key) {
       if (registry.def(key)?.respawn) engine.respawn();
       panel.refresh();
+      panel.setPreset('');
       scheduleSave();
     },
     onChange: () => scheduleSave(),
@@ -464,7 +472,10 @@ async function boot() {
   let statsTimer = 0;
 
   function tick(now: number) {
-    const dt = Math.min((now - last) / 1000, 1 / 20);
+    const rawDt = (now - last) / 1000;
+    // The simulation step is capped (a hitch must not explode the forces);
+    // the fps readout uses the real interval so slow frames show as slow.
+    const dt = Math.min(rawDt, 1 / 20);
     last = now;
     const t0 = performance.now();
 
@@ -506,7 +517,7 @@ async function boot() {
 
     frames++;
     cpuMs += (performance.now() - t0 - cpuMs) * 0.1;
-    if (dt > 0) fps += (1 / dt - fps) * 0.05;
+    if (rawDt > 0) fps += (1 / rawDt - fps) * 0.05;
 
     if (now - statsTimer > 250) {
       statsTimer = now;

@@ -137,7 +137,9 @@ export class ParamRegistry {
         if (d.min !== undefined) n = Math.max(d.min, n);
         if (d.max !== undefined) n = Math.min(d.max, n);
         if (d.kind === 'int' || d.kind === 'enum') n = Math.round(n);
-        next = n;
+        // Enums only accept one of their options (a stale or hand-edited preset
+        // could otherwise select a shape / resolution that does not exist).
+        if (d.kind !== 'enum' || !d.options || Object.values(d.options).includes(n)) next = n;
       }
       if (next === undefined) continue;
       if (JSON.stringify(next) !== JSON.stringify(this.values[key])) changed.push(key);

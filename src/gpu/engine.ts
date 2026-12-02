@@ -173,6 +173,9 @@ export class Engine {
   private depth?: GPUTexture;
   private hdr?: GPUTexture;
   private accum?: GPUBuffer;
+  /** Attachment views, made once per resize instead of every frame. */
+  private views: { hdr: GPUTextureView; albedo: GPUTextureView; viewDepth: GPUTextureView; depth: GPUTextureView } | null =
+    null;
   private needInit = true;
 
   private readonly querySet?: GPUQuerySet;
@@ -617,6 +620,12 @@ export class Engine {
     this.depth = d.createTexture({ label: 'depth', size, format: 'depth24plus', usage: RA });
     this.hdr = d.createTexture({ label: 'hdrA', size, format: 'rgba16float', usage: SB | TB | RA });
     this.hdrB = d.createTexture({ label: 'hdrB', size, format: 'rgba16float', usage: SB | TB | RA });
+    this.views = {
+      hdr: this.hdr.createView(),
+      albedo: this.albedo.createView(),
+      viewDepth: this.viewDepth.createView(),
+      depth: this.depth.createView(),
+    };
 
     // Bloom mip chain: level i is (w, h) / 2^(i+1).
     const levels = Math.max(1, Math.min(BLOOM_MAX_LEVELS, Math.floor(Math.log2(Math.min(w, h))) - 2));
@@ -951,8 +960,9 @@ export class Engine {
    * Returns the frame's pixels (tightly packed RGBA8) when `opts.capture` is set.
    */
   frame(cam: CameraMatrices, dt: number, opts: FrameOptions = {}): Promise<Uint8Array> | null {
-    if (!this.pipes || !this.pos || !this.hdr) return null;
+    if (!this.pipes || !this.pos || !this.hdr || !this.views) return null;
     const pipes = this.pipes;
+    const views = this.views;
     this.ensureTrails();
     const groups = (this.groups ??= this.buildGroups());
     const reg = this.registry;
@@ -1019,7 +1029,7 @@ export class Engine {
         label: 'bokeh',
         colorAttachments: [
           {
-            view: this.hdr.createView(),
+            view: views.hdr,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: [lin(bg.r), lin(bg.g), lin(bg.b), 1],
@@ -1036,11 +1046,11 @@ export class Engine {
       const pass = enc.beginRenderPass({
         label: 'lit-gbuffer',
         colorAttachments: [
-          { view: this.albedo!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
-          { view: this.viewDepth!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+          { view: views.albedo, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+          { view: views.viewDepth, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
         ],
         depthStencilAttachment: {
-          view: this.depth!.createView(),
+          view: views.depth,
           depthLoadOp: 'clear',
           depthStoreOp: 'discard',
           depthClearValue: 1,
@@ -1080,7 +1090,7 @@ export class Engine {
     if (trailsOn) {
       const pass = enc.beginRenderPass({
         label: 'trails',
-        colorAttachments: [{ view: this.hdr.createView(), loadOp: 'load', storeOp: 'store' }],
+        colorAttachments: [{ view: views.hdr, loadOp: 'load', storeOp: 'store' }],
       });
       pass.setPipeline(pipes.trailDraw);
       pass.setBindGroup(0, groups.draw);

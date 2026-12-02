@@ -170,13 +170,21 @@ export class NodeGraph {
    */
   evaluate(ctx: Omit<EvalContext, 'registry'>): void {
     this.driven.clear();
-    if (!this.data.enabled) return;
+    if (!this.data.enabled) {
+      // No stale readouts in the editor while the graph is off.
+      if (this.outputs.size) this.outputs.clear();
+      return;
+    }
+    if (!this.data.nodes.length) return;
+    this.indexLinks();
     const full: EvalContext = { ...ctx, registry: this.registry };
     this.computeAll(full);
     const reg = this.registry;
     for (const n of this.data.nodes) {
       const t = NODE_TYPE.get(n.type);
       if (!t || t.eval) continue;
+      const incoming = this.incoming.get(n.id);
+      if (!incoming) continue; // nothing linked: every input is just the slider
       for (const s of this.inputsOf(n)) {
         if (!s.param) continue;
         if (s.linkable === false) continue;
@@ -201,8 +209,23 @@ export class NodeGraph {
   }
 
   /** Value arriving at a linked input, converted to its type; undefined if unconnected. */
+  /** Links grouped by target node and input, rebuilt once per evaluation. */
+  private incoming = new Map<string, Map<string, Link>>();
+  private byId = new Map<string, GraphNode>();
+
+  private indexLinks(): void {
+    this.incoming.clear();
+    this.byId.clear();
+    for (const n of this.data.nodes) this.byId.set(n.id, n);
+    for (const l of this.data.links) {
+      let m = this.incoming.get(l.to);
+      if (!m) this.incoming.set(l.to, (m = new Map()));
+      m.set(l.in, l);
+    }
+  }
+
   private resolve(n: GraphNode, s: SocketDef): Value | undefined {
-    const l = this.linkInto(n.id, s.key);
+    const l = this.incoming.get(n.id)?.get(s.key);
     if (!l) return undefined;
     const v = this.outputs.get(l.from)?.[l.out];
     return v === undefined ? undefined : convert(v, s.type);
@@ -213,9 +236,8 @@ export class NodeGraph {
     const visit = (n: GraphNode) => {
       if (done.has(n.id)) return;
       done.add(n.id);
-      for (const l of this.data.links) {
-        if (l.to !== n.id) continue;
-        const src = this.node(l.from);
+      for (const l of this.incoming.get(n.id)?.values() ?? []) {
+        const src = this.byId.get(l.from);
         if (src) visit(src);
       }
       const t = NODE_TYPE.get(n.type);

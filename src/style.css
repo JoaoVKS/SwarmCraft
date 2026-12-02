@@ -39,16 +39,20 @@ body {
   position: fixed;
   top: 8px;
   right: 8px;
-  width: 300px;
+  width: 320px;
   max-height: calc(100vh - 16px);
   overflow-y: auto;
+  /* Tweakpane: narrower value column so labels fit on one line. */
+  --bld-vw: 150px;
+  scrollbar-width: thin;
+  scrollbar-color: #444 transparent;
 }
 
 #errors {
   position: fixed;
   left: 8px;
   bottom: 8px;
-  right: 320px;
+  right: 340px;
   max-height: 40vh;
   overflow: auto;
   padding: 8px 10px;
@@ -87,7 +91,7 @@ body {
 .ne-root {
   position: fixed;
   left: 8px;
-  right: 316px;
+  right: 336px;
   bottom: 8px;
   height: var(--ne-h, 42vh);
   display: flex;
@@ -116,7 +120,8 @@ body {
   border-bottom: 1px solid #1f2230;
 }
 .ne-title { font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; font-size: 10px; color: var(--ne-accent); margin-right: 6px; }
-.ne-hint { color: #5d6176; margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Shrinks (and ellipsizes) before the buttons after it wrap to a second row. */
+.ne-hint { color: #5d6176; flex: 1 1 0; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ne-btn {
   background: transparent;
   color: var(--ne-text);

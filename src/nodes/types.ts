@@ -138,9 +138,18 @@ export const paramSocket = (d: ParamDef): SocketDef => ({
   linkable: drivable(d),
 });
 
-/** Every parameter of a folder: drivable ones get a socket, the rest are plain fields. */
-const folderSockets = (reg: ParamRegistry, folder: string) =>
-  reg.defs.filter((d) => d.folder === folder).map(paramSocket);
+/**
+ * Every parameter of a folder: drivable ones get a socket, the rest are plain
+ * fields. Cached: the definitions never change and the graph asks every frame.
+ */
+const socketCache = new WeakMap<ParamRegistry, Map<string, SocketDef[]>>();
+const folderSockets = (reg: ParamRegistry, folder: string): SocketDef[] => {
+  let byFolder = socketCache.get(reg);
+  if (!byFolder) socketCache.set(reg, (byFolder = new Map()));
+  let list = byFolder.get(folder);
+  if (!list) byFolder.set(folder, (list = reg.defs.filter((d) => d.folder === folder).map(paramSocket)));
+  return list;
+};
 
 const f = (key: string, label: string, def = 0, extra: Partial<SocketDef> = {}): SocketDef => ({
   key,
