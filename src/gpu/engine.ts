@@ -937,7 +937,7 @@ export class Engine {
 
     if (!lit && dof) {
       // ── Glow with depth of field: CoC-sized additive bokeh sprites ──
-      const bg = reg.values.background as { r: number; g: number; b: number };
+      const bg = reg.color('background');
       const lin = (c: number) => Math.max(c, 0) ** 2.2;
       const pass = enc.beginRenderPass({
         label: 'bokeh',

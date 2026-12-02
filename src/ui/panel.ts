@@ -2,6 +2,7 @@ import { Pane } from 'tweakpane';
 import { AUDIO_SIGNALS, type AudioFeatures } from '../audio/analyzer';
 import type { ModSlot } from '../audio/modulation';
 import { FOLDERS } from '../params/defs';
+import { PARAM_HINTS } from '../params/hints';
 import type { ParamDef, ParamRegistry } from '../params/registry';
 
 export interface PanelHooks {
@@ -16,6 +17,7 @@ export interface PanelHooks {
   onCancelRender(): void;
   /** Sets "Audio start" to the current playback position of the audio file. */
   onMarkAudioStart(): void;
+  onToggleNodes(): void;
 }
 
 /** Audio controls that are not plain parameters: sources, meters, modulation slots. */
@@ -35,7 +37,23 @@ export interface AudioPanel {
 
 export interface Panel {
   refresh(): void;
+  /** Marks the sliders of parameters the node graph currently drives. */
+  setDriven(keys: ReadonlySet<string>): void;
 }
+
+/** Sets a blade's tooltip (native title) and returns it. */
+function tip<T extends { element: HTMLElement }>(api: T, text: string): T {
+  api.element.title = text;
+  return api;
+}
+
+const SIGNAL_HINTS: Record<string, string> = {
+  level: 'Overall loudness, 0..1 (auto-gained to the recent peak).',
+  bass: 'Low frequencies, 30–150 Hz (kick, bass).',
+  mid: 'Middle frequencies, 150 Hz–2 kHz (voice, most instruments).',
+  treble: 'High frequencies, 2–12 kHz (hi-hats, air).',
+  beat: 'Jumps to 1 on each detected beat, then decays.',
+};
 
 /** Builds the Tweakpane UI straight from the parameter definitions. */
 export function createPanel(
@@ -49,19 +67,22 @@ export function createPanel(
 
   const top = pane.addFolder({ title: 'Session' });
   const presetState = { preset: presets[0] };
-  top
+  const presetApi = top
     .addBinding(presetState, 'preset', {
       label: 'Preset',
       options: Object.fromEntries(presets.map((p) => [p, p])),
     })
     .on('change', (ev) => hooks.onPreset(ev.value));
-  top.addButton({ title: 'Respawn particles' }).on('click', () => hooks.onRespawn());
-  top.addButton({ title: 'Reset to defaults' }).on('click', () => hooks.onResetDefaults());
-  top.addButton({ title: 'Export preset JSON' }).on('click', () => hooks.onExport());
-  top.addButton({ title: 'Import preset JSON' }).on('click', () => hooks.onImport());
-  top.addButton({ title: 'Run benchmark' }).on('click', () => hooks.onBenchmark());
+  tip(presetApi, 'Built-in looks. Loading one replaces the slider values and camera; the node graph is kept.');
+  tip(top.addButton({ title: 'Node editor' }).on('click', () => hooks.onToggleNodes()), 'Open the node editor: drive parameters with nodes (LFOs, audio, math…). The sliders keep working.');
+  tip(top.addButton({ title: 'Respawn particles' }).on('click', () => hooks.onRespawn()), 'Send every particle back to its spawn position.');
+  tip(top.addButton({ title: 'Reset to defaults' }).on('click', () => hooks.onResetDefaults()), 'Set every parameter back to its default (the node graph is kept).');
+  tip(top.addButton({ title: 'Export preset JSON' }).on('click', () => hooks.onExport()), 'Download the current parameters, modulation slots and node graph as a JSON file.');
+  tip(top.addButton({ title: 'Import preset JSON' }).on('click', () => hooks.onImport()), 'Load a preset JSON exported earlier.');
+  tip(top.addButton({ title: 'Run benchmark' }).on('click', () => hooks.onBenchmark()), 'Measure GPU time from 0.5M to 30M particles in the current render mode (takes ~30 s).');
 
   const folders = new Map<string, ReturnType<typeof pane.addFolder>>();
+  const bindings = new Map<string, { label: string | null | undefined }>();
   for (const def of registry.defs) {
     let folder = folders.get(def.folder);
     if (!folder) {
@@ -79,33 +100,38 @@ export function createPanel(
     } else if (def.kind === 'color') {
       opts.color = { type: 'float' };
     }
-    folder.addBinding(registry.values, def.key, opts).on('change', () => {
+    const binding = folder.addBinding(registry.values, def.key, opts).on('change', () => {
       hooks.onParamChange(def);
       if (def.key === 'renderMode') syncModeFolders();
     });
+    bindings.set(def.key, binding);
+    const hint = PARAM_HINTS[def.key];
+    if (hint) binding.element.title = hint;
+    else if (import.meta.env.DEV) console.warn(`[swarmcraft] no hint for param "${def.key}"`);
   }
 
   const renderFolder = folders.get(FOLDERS.RENDER);
   if (renderFolder) {
-    renderFolder.addButton({ title: 'Choose folder & render' }).on('click', () => hooks.onRender());
-    renderFolder.addButton({ title: 'Cancel render' }).on('click', () => hooks.onCancelRender());
+    tip(renderFolder.addButton({ title: 'Choose folder & render' }).on('click', () => hooks.onRender()), 'Pick an output folder and render the image sequence with the settings above.');
+    tip(renderFolder.addButton({ title: 'Cancel render' }).on('click', () => hooks.onCancelRender()), 'Stop the render after the current frame.');
     const startIndex = renderFolder.children.findIndex((c) => 'key' in c && c.key === 'outAudioStart');
     renderFolder
       .addButton({ title: 'Audio start = playback position', index: startIndex >= 0 ? startIndex + 1 : undefined })
-      .on('click', () => hooks.onMarkAudioStart());
+      .on('click', () => hooks.onMarkAudioStart())
+      .element.title = 'Set Audio start to where the audio file is playing right now. Turn sync off first so the whole file plays.';
   }
 
   const audioFolder = folders.get(FOLDERS.AUDIO);
   if (audioFolder && audio) {
     // Sources and status above the analysis parameters.
     let i = 0;
-    audioFolder.addBinding(audio.state, 'status', { label: 'Input', readonly: true, interval: 250, index: i++ });
-    audioFolder.addButton({ title: 'Microphone', index: i++ }).on('click', () => audio.onMicrophone());
-    audioFolder.addButton({ title: 'System / tab audio', index: i++ }).on('click', () => audio.onSystemAudio());
-    audioFolder.addButton({ title: 'Audio file…', index: i++ }).on('click', () => audio.onFile());
-    audioFolder.addButton({ title: 'Stop audio', index: i++ }).on('click', () => audio.onStop());
+    tip(audioFolder.addBinding(audio.state, 'status', { label: 'Input', readonly: true, interval: 250, index: i++ }), 'Current audio source.');
+    tip(audioFolder.addButton({ title: 'Microphone', index: i++ }).on('click', () => audio.onMicrophone()), 'Listen to the microphone (the browser asks for permission).');
+    tip(audioFolder.addButton({ title: 'System / tab audio', index: i++ }).on('click', () => audio.onSystemAudio()), 'Capture system or tab audio: in the share picker, tick "Share system audio" or "Share tab audio".');
+    tip(audioFolder.addButton({ title: 'Audio file…', index: i++ }).on('click', () => audio.onFile()), 'Play an audio file in a loop and analyse it. Needed for audio-synced renders.');
+    tip(audioFolder.addButton({ title: 'Stop audio', index: i++ }).on('click', () => audio.onStop()), 'Stop the audio input; all signals fall to 0.');
     for (const sig of AUDIO_SIGNALS) {
-      audioFolder.addBinding(audio.features, sig, {
+      const meter = audioFolder.addBinding(audio.features, sig, {
         readonly: true,
         view: 'graph',
         min: 0,
@@ -113,16 +139,27 @@ export function createPanel(
         interval: 33,
         index: i++,
       });
+      tip(meter, SIGNAL_HINTS[sig] ?? '');
     }
 
     const mod = audioFolder.addFolder({ title: 'Modulation', expanded: true });
+    mod.element.title = 'Simple audio → parameter routing. For more control use the node editor.';
     const targetOptions = { '—': '', ...audio.targets };
     const sourceOptions = Object.fromEntries(AUDIO_SIGNALS.map((s) => [s, s]));
     audio.slots.forEach((slot, n) => {
       if (n > 0) mod.addBlade({ view: 'separator' });
-      mod.addBinding(slot, 'target', { label: `${n + 1} target`, options: targetOptions }).on('change', audio.onSlotChange);
-      mod.addBinding(slot, 'source', { label: 'source', options: sourceOptions }).on('change', audio.onSlotChange);
-      mod.addBinding(slot, 'amount', { label: 'amount', min: -1, max: 1, step: 0.01 }).on('change', audio.onSlotChange);
+      tip(
+        mod.addBinding(slot, 'target', { label: `${n + 1} target`, options: targetOptions }).on('change', audio.onSlotChange),
+        'Parameter this slot modulates (— = slot off).',
+      );
+      tip(
+        mod.addBinding(slot, 'source', { label: 'source', options: sourceOptions }).on('change', audio.onSlotChange),
+        'Audio signal that drives the parameter.',
+      );
+      tip(
+        mod.addBinding(slot, 'amount', { label: 'amount', min: -1, max: 1, step: 0.01 }).on('change', audio.onSlotChange),
+        'How far a full signal moves the parameter, as a fraction of its slider range. Negative pushes the other way.',
+      );
     });
   }
 
@@ -135,10 +172,21 @@ export function createPanel(
   }
   syncModeFolders();
 
+  let driven = new Set<string>();
   return {
     refresh() {
       pane.refresh();
       syncModeFolders();
+    },
+    setDriven(keys) {
+      if (keys.size === driven.size && [...keys].every((k) => driven.has(k))) return;
+      for (const k of new Set([...driven, ...keys])) {
+        const b = bindings.get(k);
+        const label = registry.def(k)?.label;
+        // Like a driven property in Blender: the slider keeps the base value.
+        if (b) b.label = keys.has(k) ? `◆ ${label}` : label;
+      }
+      driven = new Set(keys);
     },
   };
 }

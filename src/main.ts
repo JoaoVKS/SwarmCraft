@@ -1,21 +1,25 @@
 import './style.css';
-import { AudioInput, FileAnalyzer, type AnalysisSettings } from './audio/analyzer';
+import { AudioInput, FileAnalyzer, type AnalysisSettings, type AudioFeatures } from './audio/analyzer';
 import { applyModulation, loadSlots, modulatable, newSlots } from './audio/modulation';
 import { OrbitCamera } from './camera';
 import { initGpu } from './gpu/device';
 import { Engine } from './gpu/engine';
+import { NodeEditor } from './nodes/editor';
+import { NodeGraph } from './nodes/graph';
 import { PARAM_DEFS } from './params/defs';
 import { PRESETS } from './params/presets';
 import { ParamRegistry } from './params/registry';
 import { renderSequence, renderSettings } from './render/offline';
 import { devServerSink, directorySink, type OutputSink } from './render/sink';
 import { shaderSources } from './shaders/index';
-import { createPanel } from './ui/panel';
+import { createPanel, type AudioPanel, type PanelHooks } from './ui/panel';
 
 const STORAGE_KEY = 'swarmcraft.params.v1';
 /** Key used before the rename; read once so saved settings carry over. */
 const LEGACY_STORAGE_KEY = 'particles.params.v1';
 const MODS_KEY = 'swarmcraft.modulation.v1';
+const NODES_KEY = 'swarmcraft.nodes.v1';
+const SILENT: AudioFeatures = { level: 0, bass: 0, mid: 0, treble: 0, beat: 0 };
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const statsEl = document.getElementById('stats')!;
@@ -76,18 +80,36 @@ async function boot() {
     /* ignore corrupt storage */
   }
 
+  // ── Node graph: optional, drives parameters on top of the sliders ──
+  const graph = new NodeGraph(registry);
+  try {
+    graph.load(JSON.parse(localStorage.getItem(NODES_KEY) ?? 'null'));
+  } catch {
+    /* ignore corrupt storage */
+  }
+  /** Live clock for the graph's Time / LFO nodes (seconds since load). */
+  let graphTime = 0;
+
   let saveTimer = 0;
   const scheduleSave = () => {
     clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(registry.snapshot()));
       localStorage.setItem(MODS_KEY, JSON.stringify(slots));
+      localStorage.setItem(NODES_KEY, JSON.stringify(graph.toJSON()));
     }, 300);
   };
 
-  /** Applies parameter values; a `modulation` entry (exported presets) replaces the slots. */
+  /**
+   * Applies parameter values; `modulation` / `nodes` entries (exported presets)
+   * replace the slots / the node graph.
+   */
   const applyValues = (values: Record<string, unknown>, fromDefaults: boolean) => {
     if ('modulation' in values) loadSlots(slots, values.modulation, registry);
+    if ('nodes' in values) {
+      graph.load(values.nodes);
+      editor.rebuild();
+    }
     const changed = fromDefaults ? [...registry.resetToDefaults(), ...registry.apply(values)] : registry.apply(values);
     if (changed.some((k) => registry.def(k)?.respawn)) engine.respawn();
     panel.refresh();
@@ -154,8 +176,10 @@ async function boot() {
 
     // Audio sync: modulation follows the loaded file from "Audio start", analysed
     // at each simulation step's exact time. Otherwise (live audio is not
-    // reproducible) the render uses the unmodulated values.
-    let audioJob: Pick<Parameters<typeof renderSequence>[4], 'audio' | 'beforeStep'> = {};
+    // reproducible) audio slots are off and the graph's Audio node is silent.
+    // The node graph runs on the render clock (0 = first frame).
+    let analyze = (_time: number, _dt: number): AudioFeatures | null => null;
+    let audioJob: Pick<Parameters<typeof renderSequence>[4], 'audio'> = {};
     if (registry.bool('outAudioSync')) {
       const file = audio.file;
       if (!file) {
@@ -168,19 +192,27 @@ async function boot() {
         return;
       }
       const analyzer = new FileAnalyzer(file.buffer);
-      audioJob = {
-        audio: { name: file.name, buffer: file.buffer, start },
-        beforeStep: (time, dt) => applyModulation(registry, slots, analyzer.at(start + time, dt, analysisSettings())),
-      };
+      audioJob = { audio: { name: file.name, buffer: file.buffer, start } };
+      analyze = (time, dt) => analyzer.at(start + time, dt, analysisSettings());
     }
+    const beforeStep = (time: number, dt: number) => {
+      registry.overrides.clear();
+      registry.colorOverrides.clear();
+      const features = analyze(time, dt);
+      if (features) applyModulation(registry, slots, features);
+      graph.evaluate({ time, dt, audio: features ?? SILENT });
+    };
     rendering = true;
     registry.overrides.clear();
+    registry.colorOverrides.clear();
+    graph.reset();
     renderControl.cancelled = false;
     const s = renderSettings(registry);
     renderText = `Render: starting ${s.label} @ ${s.fps} fps…`;
     try {
       await renderSequence(engine, camera, registry, canvas, {
         ...audioJob,
+        beforeStep,
         sink: out,
         control: renderControl,
         onProgress(p) {
@@ -199,6 +231,8 @@ async function boot() {
     } finally {
       rendering = false;
       registry.overrides.clear();
+      registry.colorOverrides.clear();
+      graph.reset();
     }
   }
 
@@ -211,7 +245,7 @@ async function boot() {
     engine.respawn();
   }
 
-  const panel = createPanel(document.getElementById('panel')!, registry, Object.keys(PRESETS), {
+  const panelHooks: PanelHooks = {
     onParamChange(def) {
       if (def.respawn) engine.respawn();
       scheduleSave();
@@ -223,7 +257,7 @@ async function boot() {
       engine.respawn();
     },
     onExport() {
-      const preset = { ...registry.snapshot(), modulation: slots };
+      const preset = { ...registry.snapshot(), modulation: slots, nodes: graph.toJSON() };
       const blob = new Blob([JSON.stringify(preset, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -260,7 +294,9 @@ async function boot() {
       }
       applyValues({ outAudioStart: Math.round(pos * 100) / 100 }, false);
     },
-  }, {
+    onToggleNodes: () => editor.toggle(),
+  };
+  const audioPanel: AudioPanel = {
     state: audioState,
     features: audio.features,
     slots,
@@ -282,6 +318,37 @@ async function boot() {
       audioState.status = audio.status;
     },
     onSlotChange: () => scheduleSave(),
+  };
+  const panel = createPanel(document.getElementById('panel')!, registry, Object.keys(PRESETS), panelHooks, audioPanel);
+
+  // The node editor reaches the same actions as the panel (nodes-only mode hides the panel).
+  const editorActions: Record<string, () => void> = {
+    'audio:mic': audioPanel.onMicrophone,
+    'audio:system': audioPanel.onSystemAudio,
+    'audio:file': audioPanel.onFile,
+    'audio:stop': audioPanel.onStop,
+    'render:start': panelHooks.onRender,
+    'render:cancel': panelHooks.onCancelRender,
+    'render:markAudio': panelHooks.onMarkAudioStart,
+    respawn: panelHooks.onRespawn,
+    reset: panelHooks.onResetDefaults,
+    export: panelHooks.onExport,
+    import: panelHooks.onImport,
+    benchmark: panelHooks.onBenchmark,
+  };
+  const editor = new NodeEditor(document.body, graph, registry, {
+    onParamEdit(key) {
+      if (registry.def(key)?.respawn) engine.respawn();
+      panel.refresh();
+      scheduleSave();
+    },
+    onChange: () => scheduleSave(),
+    action(name) {
+      if (name.startsWith('preset:')) loadPreset(name.slice(7));
+      else editorActions[name]?.();
+    },
+    status: (name) => (name === 'audio' ? audio.status : renderText || 'Ready'),
+    presets: Object.keys(PRESETS),
   });
 
   async function startAudio(start: () => Promise<void>) {
@@ -308,6 +375,8 @@ async function boot() {
       preset: (name: string) => loadPreset(name),
       audio,
       slots,
+      graph,
+      editor,
       /** Render into the browser's private storage (no folder picker), for testing. */
       renderToOpfs: async (folder = 'render-test') => {
         const root = await navigator.storage.getDirectory();
@@ -356,11 +425,15 @@ async function boot() {
     audio.setSection(
       registry.bool('outAudioSync') ? { start: registry.num('outAudioStart'), duration: registry.num('outSeconds') } : null,
     );
-    if (audio.active) {
-      applyModulation(registry, slots, audio.update(dt, analysisSettings()));
-    } else if (registry.overrides.size) {
-      registry.overrides.clear();
-    }
+    // Overrides are rebuilt every frame: audio slots first, then the node graph.
+    registry.overrides.clear();
+    registry.colorOverrides.clear();
+    const features = audio.active ? audio.update(dt, analysisSettings()) : SILENT;
+    if (audio.active) applyModulation(registry, slots, features);
+    graphTime += dt;
+    graph.evaluate({ time: graphTime, dt, audio: features });
+    panel.setDriven(graph.driven);
+    editor.tick(now);
     audioState.status = audio.status;
 
     camera.update(dt, registry.num('autoRotate'));

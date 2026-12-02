@@ -105,7 +105,7 @@ export async function renderSequence(
     JSON.stringify(
       {
         render: s,
-        camera: { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance },
+        camera: { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, target: [...camera.target] },
         params: registry.snapshot(),
         audio: job.audio ? { file: job.audio.name, start: job.audio.start } : undefined,
       },

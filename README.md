@@ -20,8 +20,12 @@ Display → Graphics.
 
 ## Controls
 
-- Drag: orbit · wheel: zoom · double-click: reset camera
+- Drag: orbit · right / middle / Shift+drag: pan · wheel: zoom (Shift = fine)
+  · double-click: reset camera. Panning moves the orbit target, so it also
+  frames offline renders and the Blender camera track.
 - Every slider is live. Values autosave to localStorage.
+- Hover any slider, button, node, socket or node field for a tooltip that
+  explains what it does (texts in `src/params/hints.ts` and `src/nodes/hints.ts`).
 - **Export / Import preset JSON** to keep looks.
 - **Run benchmark** steps through 0.5M → 30M particles in the current render
   mode and reports GPU frame time. GPU time is the real metric (FPS is capped by vsync).
@@ -104,6 +108,68 @@ ffmpeg -framerate 30 -i frame_%05d.png -i audio.wav -c:v libx264 -crf 16 -pix_fm
 
 Without sync, offline renders ignore live audio (they use the base values).
 
+## Node editor
+
+Session → **Node editor** opens an optional node graph over the same
+parameters, in the spirit of Blender's material nodes: the sliders keep
+working exactly as before, and the graph is extra creative freedom on top.
+
+- **Output nodes** (Forces, Look, Lit, Glow, Bloom, Depth of field, Trails,
+  Structure, Simulation, or **Set parameter** for a single one) list
+  parameters as inputs. An unconnected input *is* the slider: dragging it
+  changes the same value the panel shows, and the other way round.
+- **Connect** something into a parameter input to drive it. The slider keeps
+  the base value and its label gets a ◆, like a driven property in Blender;
+  the graph's result wins while the graph is enabled. Unticking **Enabled**,
+  deleting the link or clearing the graph falls back to the slider value.
+- Nodes: **Time**, **Audio** (level/bass/mid/treble/beat), **Parameter**
+  (reads a slider's base value), **Value**; **LFO** (sine, triangle, saw,
+  square, random steps, smooth random), **Noise**, **Envelope** (retriggers on
+  a rising edge, e.g. from beat); **Math**, **Map Range**, **Mix**,
+  **Clamp**, **Smooth**; **Combine HSV / RGB**, **Mix Color**.
+- **Shift+A** (anywhere, it opens the editor if needed) or right-click opens
+  the add-node search, like Blender's: browse by category or type to search
+  nodes *and parameters* (typing "curl" offers Set parameter / Parameter
+  nodes already pointed at Curl strength, frequency…). Arrows move, Enter
+  adds at the pointer, Esc closes; the line at the bottom explains the
+  highlighted entry.
+  Drag from a socket to link; drag a linked input away to unlink. Drag a node
+  to move it, empty space or middle mouse to pan, wheel to zoom. X / Delete
+  removes the selected node, Ctrl+D duplicates it, Home frames everything.
+  Number fields scrub sideways (Shift = fine) or take typed values on click.
+- **Example** builds a small graph: bass → curl strength, slow LFO → hue of
+  the high ramp color. **All params** adds one output node per parameter
+  folder, plus **Audio** and **Render Output**.
+
+### Nodes-only mode
+
+**Nodes only** (in the editor's toolbar) hides the slider panel: the viewport
+sits on top, the editor is docked below it (drag the top edge to resize), and
+the toolbar gets the session controls (preset, respawn, reset, export /
+import, benchmark). **Show panel** brings the sliders back; the graph stays.
+An empty graph starts with **All params**, so nothing is out of reach:
+
+- Every parameter appears on an output node. Parameters that cannot be driven
+  (spawn shape, particle count, render mode, toggles, buffer sizes) are plain
+  fields with no socket; changing a respawn parameter respawns, as in the panel.
+- **Audio** has the source buttons (microphone, system / tab, file, stop), the
+  input status and the analysis settings next to its outputs.
+- **Render Output** has every render setting, **Choose folder & render**,
+  **Cancel**, **Audio start = playback** and the render progress.
+
+The modulation slots stay panel-only (nodes do the same job). The mode and
+the editor height are remembered.
+
+Only per-frame safe parameters can be driven (no respawn, no buffer sizes,
+no render/audio settings). Audio slots apply first; the graph applies after
+and wins on the same parameter. The graph is saved with the session and in
+exported presets (`nodes`); presets without it keep the current graph.
+
+In offline renders the graph runs on the render clock (Time = 0 on the first
+frame, negative during pre-roll), stateful nodes restart, and the Audio node
+follows the file when **Sync to audio file** is on (silent otherwise), so
+renders are reproducible.
+
 ## Blender export
 
 Enable **Write Blender cache** in the Render folder (image frames can be turned
@@ -165,6 +231,9 @@ src/
     composite.wgsl     offline: linear accumulation (motion blur), EXR half packing
   audio/analyzer.ts    audio input + band / envelope / onset analysis
   audio/modulation.ts  modulation slots → registry overrides
+  nodes/types.ts       node types (sockets, settings, evaluation)
+  nodes/graph.ts       graph model, evaluation → registry overrides, save/load
+  nodes/editor.ts      DOM/SVG node editor
   render/              offline loop, PNG + EXR encoders, output sinks
 ```
 
@@ -177,5 +246,6 @@ Adding a parameter = one line in `defs.ts`, then use `P.yourKey` in any shader.
 3. ~~Audio analysis (bands, envelope, onsets) → modulation slots on any param~~
    and audio-synced offline renders from a file (next: LFOs, MIDI)
 4. ~~Render mode: fixed timestep, 4K PNG / EXR sequence, motion blur, Blender point-cache export~~
-5. Node graph UI over the same parameter registry
+5. ~~Node graph UI over the same parameter registry~~ (next: per-particle
+   nodes compiled to WGSL, e.g. custom force fields)
 6. Neighbor grid (true clumping / separation), then fire/smoke and glossy droplets

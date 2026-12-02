@@ -4,6 +4,7 @@ export interface CameraView {
   yaw?: number;
   pitch?: number;
   distance?: number;
+  target?: Vec3;
 }
 
 export interface CameraMatrices {
@@ -15,7 +16,13 @@ export interface CameraMatrices {
   distance: number;
 }
 
-/** Orbit camera: drag to rotate, wheel to zoom, double-click to reset. */
+/**
+ * Orbit camera.
+ *   left drag                       orbit
+ *   right / middle / Shift+left drag pan (moves the orbit target)
+ *   wheel                           zoom (Shift = fine)
+ *   double-click                    reset
+ */
 export class OrbitCamera {
   yaw = 0.7;
   pitch = 0.25;
@@ -23,35 +30,57 @@ export class OrbitCamera {
   fovY = (40 * Math.PI) / 180;
   readonly target: Vec3 = [0, 0, 0];
 
-  constructor(el: HTMLElement) {
-    let dragging = false;
+  constructor(private readonly el: HTMLElement) {
+    let mode: 'orbit' | 'pan' | null = null;
     let lx = 0;
     let ly = 0;
     el.addEventListener('pointerdown', (e) => {
-      dragging = true;
+      mode = e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey) ? 'pan' : e.button === 0 ? 'orbit' : null;
+      if (!mode) return;
+      e.preventDefault();
       lx = e.clientX;
       ly = e.clientY;
       el.setPointerCapture(e.pointerId);
     });
     el.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
-      this.yaw -= (e.clientX - lx) * 0.006;
-      this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch + (e.clientY - ly) * 0.006));
+      if (!mode) return;
+      const dx = e.clientX - lx;
+      const dy = e.clientY - ly;
       lx = e.clientX;
       ly = e.clientY;
+      if (mode === 'pan') this.pan(dx, dy);
+      else {
+        this.yaw -= dx * 0.006;
+        this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch + dy * 0.006));
+      }
     });
-    const stop = () => (dragging = false);
+    const stop = () => (mode = null);
     el.addEventListener('pointerup', stop);
     el.addEventListener('pointercancel', stop);
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
     el.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
-        this.distance = Math.max(0.3, Math.min(40, this.distance * Math.exp(e.deltaY * 0.001)));
+        const k = e.shiftKey ? 0.0002 : 0.001;
+        this.distance = Math.max(0.1, Math.min(80, this.distance * Math.exp(e.deltaY * k)));
       },
       { passive: false },
     );
     el.addEventListener('dblclick', () => this.reset());
+  }
+
+  /** Moves the orbit target in the view plane so the scene follows the pointer. */
+  pan(dxPx: number, dyPx: number): void {
+    const worldPerPx = (2 * this.distance * Math.tan(this.fovY / 2)) / Math.max(1, this.el.clientHeight);
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const sy = Math.sin(this.yaw);
+    const cy = Math.cos(this.yaw);
+    // Camera right and up vectors (see lookAt in matrices()).
+    const right: Vec3 = [cy, 0, -sy];
+    const up: Vec3 = [-sp * sy, cp, -sp * cy];
+    for (let i = 0; i < 3; i++) this.target[i] += (-dxPx * right[i] + dyPx * up[i]) * worldPerPx;
   }
 
   /** Back to the default framing, optionally overridden (presets use this). */
@@ -59,6 +88,10 @@ export class OrbitCamera {
     this.yaw = view.yaw ?? 0.7;
     this.pitch = view.pitch ?? 0.25;
     this.distance = view.distance ?? 5.2;
+    const t = view.target ?? [0, 0, 0];
+    this.target[0] = t[0];
+    this.target[1] = t[1];
+    this.target[2] = t[2];
   }
 
   update(dt: number, autoRotate: number): void {

@@ -4,9 +4,9 @@
  *   - the UI control (panel.ts),
  *   - the WGSL `Params` uniform struct and its byte layout,
  *   - preset save/load (JSON).
- * Modulation (audio, later LFOs / MIDI) writes temporary values into
- * `overrides`; they win in `num()` and `pack()` but never touch `values`, so
- * sliders, presets and saves keep the unmodulated base value.
+ * Modulation (audio slots, the node graph) writes temporary values into
+ * `overrides` / `colorOverrides`; they win in `num()`, `color()` and `pack()`
+ * but never touch `values`, so sliders, presets and saves keep the base value.
  */
 
 export type Color = { r: number; g: number; b: number };
@@ -43,6 +43,8 @@ export class ParamRegistry {
   readonly values: Record<string, ParamValue> = {};
   /** Modulated values for numeric params, recomputed every frame. */
   readonly overrides = new Map<string, number>();
+  /** Same for color params. */
+  readonly colorOverrides = new Map<string, Color>();
   readonly byteSize: number;
   private readonly fields: Field[] = [];
   private readonly byKey = new Map<string, ParamDef>();
@@ -77,6 +79,10 @@ export class ParamRegistry {
     throw new Error(`Param "${key}" is not numeric`);
   }
 
+  color(key: string): Color {
+    return this.colorOverrides.get(key) ?? (this.values[key] as Color);
+  }
+
   bool(key: string): boolean {
     return Boolean(this.values[key]);
   }
@@ -93,7 +99,7 @@ export class ParamRegistry {
       const v = this.values[f.key];
       const i = f.offset / 4;
       if (f.type === 'vec3f') {
-        const c = v as Color;
+        const c = this.colorOverrides.get(f.key) ?? (v as Color);
         dst[i] = c.r;
         dst[i + 1] = c.g;
         dst[i + 2] = c.b;
