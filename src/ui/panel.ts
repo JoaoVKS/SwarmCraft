@@ -18,6 +18,11 @@ export interface PanelHooks {
   /** Sets "Audio start" to the current playback position of the audio file. */
   onMarkAudioStart(): void;
   onToggleNodes(): void;
+  /** Opens a 3D file for the mesh spawn shapes. */
+  onLoadMesh(): void;
+  onClearMesh(): void;
+  /** Loaded mesh description, shown read-only and polled. */
+  meshState: { status: string };
 }
 
 /** Audio controls that are not plain parameters: sources, meters, modulation slots. */
@@ -108,6 +113,24 @@ export function createPanel(
     const hint = PARAM_HINTS[def.key];
     if (hint) binding.element.title = hint;
     else if (import.meta.env.DEV) console.warn(`[swarmcraft] no hint for param "${def.key}"`);
+  }
+
+  const simFolder = folders.get(FOLDERS.SIM);
+  if (simFolder) {
+    let at = simFolder.children.findIndex((c) => 'key' in c && c.key === 'meshUpAxis');
+    at = at >= 0 ? at : simFolder.children.length;
+    tip(
+      simFolder.addBinding(hooks.meshState, 'status', { label: 'Mesh', readonly: true, interval: 500, index: at }),
+      'The loaded 3D file used by the "Mesh surface" / "Mesh vertices" spawn shapes. You can also drop a file onto the window.',
+    );
+    tip(
+      simFolder.addButton({ title: 'Load mesh… (FBX, OBJ, glTF, STL, PLY, DAE, 3MF)', index: at + 1 }).on('click', () => hooks.onLoadMesh()),
+      'Open a 3D file. Particles spawn on its surface and the rest spring holds them in its shape.',
+    );
+    tip(
+      simFolder.addButton({ title: 'Clear mesh', index: at + 2 }).on('click', () => hooks.onClearMesh()),
+      'Forget the loaded file (mesh shapes fall back to a sphere).',
+    );
   }
 
   const renderFolder = folders.get(FOLDERS.RENDER);

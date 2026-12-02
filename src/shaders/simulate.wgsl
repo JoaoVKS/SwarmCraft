@@ -3,6 +3,7 @@
 @group(0) @binding(2) var<storage, read_write> pos: array<vec4f>;  // xyz, age
 @group(0) @binding(3) var<storage, read_write> vel: array<vec4f>;  // xyz, life
 @group(0) @binding(4) var<storage, read_write> rest: array<vec4f>; // xyz, layer
+@group(0) @binding(5) var<storage, read_write> restNrm: array<u32>; // packed surface normal, 0 = none
 
 // Curl of a vector potential made of three decorrelated noise fields.
 // Divergence-free: particles swirl and stretch but never bunch up.
@@ -95,7 +96,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     }
     if (P.restDisplace > 0.0) {
       let d = snoiseGrad(r.xyz * P.restDisplaceFreq + vec3f(F.time * P.restDisplaceEvolve, 3.7, -1.9)).w;
-      goal += restNormal(r.xyz) * d * P.restDisplace;
+      // Loaded meshes carry their real surface normal; built-in shapes use the radial one.
+      let packed = restNrm[i];
+      let nrm = select(restNormal(r.xyz), octDecode(packed), packed != 0u);
+      goal += nrm * d * P.restDisplace;
     }
     acc += (goal - x) * P.restStrength;
   }

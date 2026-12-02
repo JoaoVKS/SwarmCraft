@@ -93,6 +93,26 @@ fn lifeFor(i: u32, gen: u32) -> f32 {
   return P.lifetime * (1.0 - P.lifeJitter * rand2(i, gen * 3u + 11u));
 }
 
+// Octahedral-encoded unit normal (see packNormal in src/mesh/loader.ts).
+fn packNormal(n: vec3f) -> u32 {
+  var e = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+  if (n.z < 0.0) {
+    e = (1.0 - abs(e.yx)) * select(vec2f(-1.0), vec2f(1.0), e >= vec2f(0.0));
+  }
+  return max(pack2x16snorm(e), 1u);
+}
+
+fn octDecode(packed: u32) -> vec3f {
+  let e = unpack2x16snorm(packed);
+  var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    let xy = (1.0 - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0));
+    n = vec3f(xy, n.z);
+  }
+  return normalize(n);
+}
+
+// Built-in shapes: outward from the centre (up for the plane).
 fn restNormal(r: vec3f) -> vec3f {
   if (u32(P.spawnShape) == 3u) {
     return vec3f(0.0, 1.0, 0.0);

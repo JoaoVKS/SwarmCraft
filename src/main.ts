@@ -4,6 +4,7 @@ import { applyModulation, loadSlots, modulatable, newSlots } from './audio/modul
 import { OrbitCamera } from './camera';
 import { initGpu } from './gpu/device';
 import { Engine } from './gpu/engine';
+import { MESH_ACCEPT, MESH_EXTENSIONS, clearMeshFile, loadMesh, loadMeshFile, saveMeshFile } from './mesh/loader';
 import { NodeEditor } from './nodes/editor';
 import { NodeGraph } from './nodes/graph';
 import { PARAM_DEFS } from './params/defs';
@@ -62,6 +63,50 @@ async function boot() {
   }
 
   const camera = new OrbitCamera(canvas);
+
+  // ── Loaded 3D mesh (spawn shapes "Mesh surface" / "Mesh vertices") ──
+  const meshState = { status: 'none (Load mesh… or drop a file)' };
+  /**
+   * Parses and uploads a 3D file. `select` switches the spawn shape to the
+   * mesh (not done when restoring the last file on startup).
+   */
+  async function useMesh(name: string, data: ArrayBuffer, select: boolean) {
+    meshState.status = `loading ${name}…`;
+    try {
+      const mesh = await loadMesh(name, data);
+      engine.setMesh(mesh);
+      meshState.status = `${name} · ${mesh.triangleCount.toLocaleString()} tris · ${mesh.vertexCount.toLocaleString()} verts`;
+      if (select) {
+        // Surface for meshes, vertices for point clouds (switchable afterwards).
+        applyValues({ spawnShape: mesh.triangleCount > 0 ? 5 : 6 }, false);
+        engine.respawn();
+        showError(null);
+        await saveMeshFile(name, data).catch((e) => console.warn('[swarmcraft] could not store mesh', e));
+      }
+    } catch (e) {
+      meshState.status = 'none (failed to load)';
+      showError(`Mesh ${name}: ${e instanceof Error ? e.message : e}`);
+      console.error(e);
+    }
+  }
+  function pickMesh() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = MESH_ACCEPT;
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (file) await useMesh(file.name, await file.arrayBuffer(), true);
+    };
+    input.click();
+  }
+  function clearMesh() {
+    engine.setMesh(null);
+    meshState.status = 'none (Load mesh… or drop a file)';
+    void clearMeshFile();
+  }
+  loadMeshFile()
+    .then((f) => f && useMesh(f.name, f.data, false))
+    .catch(() => {});
 
   // ── Audio input + modulation slots ──
   const audio = new AudioInput();
@@ -239,8 +284,9 @@ async function boot() {
   /** Applies a built-in preset on top of the defaults, including its camera framing. */
   function loadPreset(name: string) {
     const { camera: view, ...values } = PRESETS[name] ?? {};
-    // Presets without a `modulation` entry keep the current slots.
-    applyValues(values, true);
+    // Presets without a `modulation` entry keep the current slots. The mesh up
+    // axis belongs to the loaded file, not to a look, so it is kept too.
+    applyValues({ meshUpAxis: registry.values.meshUpAxis, ...values }, true);
     camera.reset(view);
     engine.respawn();
   }
@@ -295,6 +341,9 @@ async function boot() {
       applyValues({ outAudioStart: Math.round(pos * 100) / 100 }, false);
     },
     onToggleNodes: () => editor.toggle(),
+    onLoadMesh: pickMesh,
+    onClearMesh: clearMesh,
+    meshState,
   };
   const audioPanel: AudioPanel = {
     state: audioState,
@@ -335,6 +384,8 @@ async function boot() {
     export: panelHooks.onExport,
     import: panelHooks.onImport,
     benchmark: panelHooks.onBenchmark,
+    'mesh:load': pickMesh,
+    'mesh:clear': clearMesh,
   };
   const editor = new NodeEditor(document.body, graph, registry, {
     onParamEdit(key) {
@@ -347,8 +398,20 @@ async function boot() {
       if (name.startsWith('preset:')) loadPreset(name.slice(7));
       else editorActions[name]?.();
     },
-    status: (name) => (name === 'audio' ? audio.status : renderText || 'Ready'),
+    status: (name) => (name === 'audio' ? audio.status : name === 'mesh' ? `Mesh: ${meshState.status}` : renderText || 'Ready'),
     presets: Object.keys(PRESETS),
+  });
+
+  // Drop a 3D file (mesh spawn) or an audio file (audio input) onto the window.
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    if ((MESH_EXTENSIONS as readonly string[]).includes(ext)) await useMesh(file.name, await file.arrayBuffer(), true);
+    else if (file.type.startsWith('audio/')) await startAudio(() => audio.useFile(file));
+    else showError(`Can't use ${file.name}: drop a 3D file (${MESH_EXTENSIONS.join(', ')}) or an audio file.`);
   });
 
   async function startAudio(start: () => Promise<void>) {
@@ -377,6 +440,8 @@ async function boot() {
       slots,
       graph,
       editor,
+      /** Load a mesh from a URL (dev testing). */
+      mesh: async (url: string) => useMesh(url.split('/').pop()!, await (await fetch(url)).arrayBuffer(), true),
       /** Render into the browser's private storage (no folder picker), for testing. */
       renderToOpfs: async (folder = 'render-test') => {
         const root = await navigator.storage.getDirectory();

@@ -141,7 +141,7 @@ export class Engine {
 
   private readonly bgl: Record<
     | 'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom'
-    | 'composite' | 'pack' | 'presentAccum',
+    | 'composite' | 'pack' | 'presentAccum' | 'mesh',
     GPUBindGroupLayout
   >;
   private readonly linearSampler: GPUSampler;
@@ -167,6 +167,7 @@ export class Engine {
   private pos?: GPUBuffer;
   private vel?: GPUBuffer;
   private rest?: GPUBuffer;
+  private restNrm?: GPUBuffer;
   private albedo?: GPUTexture;
   private viewDepth?: GPUTexture;
   private depth?: GPUTexture;
@@ -220,7 +221,24 @@ export class Engine {
     this.bgl = {
       sim: d.createBindGroupLayout({
         label: 'sim',
-        entries: [uniform(0, C), uniform(1, C), storage(2, C, 'storage'), storage(3, C, 'storage'), storage(4, C, 'storage')],
+        entries: [
+          uniform(0, C),
+          uniform(1, C),
+          storage(2, C, 'storage'),
+          storage(3, C, 'storage'),
+          storage(4, C, 'storage'),
+          storage(5, C, 'storage'),
+        ],
+      }),
+      mesh: d.createBindGroupLayout({
+        label: 'mesh',
+        entries: [
+          storage(0, C, 'read-only-storage'),
+          storage(1, C, 'read-only-storage'),
+          storage(2, C, 'read-only-storage'),
+          uniform(3, C),
+          storage(4, C, 'read-only-storage'),
+        ],
       }),
       draw: d.createBindGroupLayout({
         label: 'draw',
@@ -384,7 +402,7 @@ export class Engine {
         exportEntry('packAge'),
       ]);
       const [init, simulate, shade, splat, resolve, lit, present] = await Promise.all([
-        compute('init', src.init, layout(b.sim)),
+        compute('init', src.init, layout(b.sim, b.mesh)),
         compute('simulate', src.simulate, layout(b.sim)),
         compute('shade', src.shade, layout(b.draw, b.shade)),
         compute('splat', src.splat, layout(b.draw, b.splat)),
@@ -485,6 +503,60 @@ export class Engine {
     this.needInit = true;
   }
 
+  // ── Loaded mesh for the mesh spawn shapes ──
+  private meshBufs: GPUBuffer[] = [];
+  private meshBind: GPUBindGroup | null = null;
+
+  /** Uploads a loaded mesh (or clears it with null) and respawns. */
+  setMesh(
+    mesh: {
+      triangles: Float32Array;
+      cdf: Float32Array;
+      vertices: Float32Array;
+      triangleNormals: Uint32Array;
+      vertexNormals: Uint32Array;
+      triangleCount: number;
+      vertexCount: number;
+    } | null,
+  ): void {
+    for (const b of this.meshBufs) b.destroy();
+    this.meshBufs = [];
+    this.meshBind = null;
+    const d = this.device;
+    const upload = (label: string, data: ArrayBufferView, usage: number) => {
+      // Never empty: bindings need at least one element.
+      const size = Math.max(16, Math.ceil(data.byteLength / 4) * 4);
+      const buf = d.createBuffer({ label, size, usage: usage | GPUBufferUsage.COPY_DST });
+      if (data.byteLength) d.queue.writeBuffer(buf, 0, data.buffer, data.byteOffset, data.byteLength);
+      this.meshBufs.push(buf);
+      return buf;
+    };
+    const S = GPUBufferUsage.STORAGE;
+    const tris = upload('meshTris', mesh?.triangles ?? new Float32Array(0), S);
+    const cdf = upload('meshCdf', mesh?.cdf ?? new Float32Array(0), S);
+    const verts = upload('meshVerts', mesh?.vertices ?? new Float32Array(0), S);
+    const info = upload('meshInfo', new Uint32Array([mesh?.triangleCount ?? 0, mesh?.vertexCount ?? 0, 0, 0]), GPUBufferUsage.UNIFORM);
+    // Triangle-corner normals, then vertex normals (init.wgsl indexes from triangles * 3).
+    const tc = mesh?.triangleCount ?? 0;
+    const normals = new Uint32Array(tc * 3 + (mesh?.vertexCount ?? 0));
+    if (mesh) {
+      normals.set(mesh.triangleNormals.subarray(0, tc * 3));
+      normals.set(mesh.vertexNormals, tc * 3);
+    }
+    const nrm = upload('meshNrm', normals, S);
+    this.meshBind = d.createBindGroup({
+      label: 'mesh',
+      layout: this.bgl.mesh,
+      entries: [tris, cdf, verts, info, nrm].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+    this.respawn();
+  }
+
+  private meshGroup(): GPUBindGroup {
+    if (!this.meshBind) this.setMesh(null);
+    return this.meshBind!;
+  }
+
   /** Allocates particle buffers for `n` particles (clamped to the GPU limit). */
   setCount(n: number): void {
     n = Math.max(1, Math.min(Math.round(n), this.maxParticles));
@@ -492,11 +564,14 @@ export class Engine {
     this.pos?.destroy();
     this.vel?.destroy();
     this.rest?.destroy();
+    this.restNrm?.destroy();
     const mk = (label: string) =>
       this.device.createBuffer({ label, size: n * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     this.pos = mk('pos');
     this.vel = mk('vel');
     this.rest = mk('rest');
+    // Packed rest-surface normal per particle (mesh spawn shapes), 4 bytes each.
+    this.restNrm = this.device.createBuffer({ label: 'restNrm', size: n * 4, usage: GPUBufferUsage.STORAGE });
     this.count = n;
     this.needInit = true;
     this.groups = null;
@@ -579,7 +654,7 @@ export class Engine {
       d.createBindGroup({ layout: this.bgl.bloom, entries: [tex(0, src), tex(1, add), tex(2, dst), samp(3)] });
     const trails = this.trails!;
     return {
-      sim: d.createBindGroup({ layout: this.bgl.sim, entries: particles }),
+      sim: d.createBindGroup({ layout: this.bgl.sim, entries: [...particles, buf(5, this.restNrm!)] }),
       draw: d.createBindGroup({ layout: this.bgl.draw, entries: particles }),
       splat: d.createBindGroup({ layout: this.bgl.splat, entries: [buf(0, this.accum!)] }),
       resolve: d.createBindGroup({ layout: this.bgl.resolve, entries: [buf(0, this.accum!), tex(1, this.hdr!)] }),
@@ -906,6 +981,7 @@ export class Engine {
       pass.setBindGroup(0, groups.sim);
       if (this.needInit) {
         pass.setPipeline(pipes.init);
+        pass.setBindGroup(1, this.meshGroup());
         this.dispatchParticles(pass);
         this.needInit = false;
       }

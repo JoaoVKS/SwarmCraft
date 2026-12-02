@@ -218,12 +218,13 @@ function advance(state: Record<string, number>, key: string, rate: number, ctx: 
   return p;
 }
 
-const folderNode = (title: string, folder: string): NodeType => ({
+const folderNode = (title: string, folder: string, extra: Partial<NodeType> = {}): NodeType => ({
   type: `out:${folder}`,
   title,
   category: 'Output',
   inputs: (_n, reg) => folderSockets(reg, folder),
   outputs: () => [],
+  ...extra,
 });
 
 /** Output node types that together cover every parameter folder. */
@@ -475,7 +476,13 @@ export const NODE_TYPES: NodeType[] = [
     },
     outputs: () => [],
   },
-  folderNode('Simulation', FOLDERS.SIM),
+  folderNode('Simulation', FOLDERS.SIM, {
+    status: 'mesh',
+    buttons: [
+      { label: 'Load mesh…', action: 'mesh:load' },
+      { label: 'Clear mesh', action: 'mesh:clear' },
+    ],
+  }),
   folderNode('Forces', FOLDERS.FORCES),
   folderNode('Structure', FOLDERS.STRUCT),
   folderNode('Look', FOLDERS.LOOK),

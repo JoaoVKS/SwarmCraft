@@ -19,6 +19,8 @@ export const SPAWN_SHAPES = {
   'Sphere grid': 2,
   'Plane grid': 3,
   'Ball volume': 4,
+  'Mesh surface (loaded file)': 5,
+  'Mesh vertices (loaded file)': 6,
 };
 
 export const RENDER_MODES = { Lit: 0, Glow: 1 };
@@ -46,6 +48,7 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'count', label: 'Particles (M)', folder: SIM, kind: 'float', default: 3, min: 0.01, max: 40, step: 0.01, cpu: true, respawn: true },
   { key: 'spawnShape', label: 'Spawn shape', folder: SIM, kind: 'enum', default: 1, options: SPAWN_SHAPES, respawn: true },
   { key: 'shells', label: 'Shells', folder: SIM, kind: 'int', default: 2, min: 1, max: 16, step: 1, respawn: true },
+  { key: 'meshUpAxis', label: 'Mesh up axis', folder: SIM, kind: 'enum', default: 0, options: { 'Y up': 0, 'Z up': 1 }, respawn: true },
   { key: 'spawnRadius', label: 'Spawn radius', folder: SIM, kind: 'float', default: 1, min: 0.02, max: 3, step: 0.01, respawn: true },
   { key: 'timeScale', label: 'Time scale', folder: SIM, kind: 'float', default: 1, min: 0, max: 4, step: 0.01, cpu: true },
   { key: 'substeps', label: 'Substeps', folder: SIM, kind: 'int', default: 2, min: 1, max: 8, step: 1, cpu: true },

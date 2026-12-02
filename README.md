@@ -33,6 +33,38 @@ Display → Graphics.
   resetting the simulation. Compile errors show at the bottom-left and the
   last working shaders keep running.
 
+## Spawning from a 3D file
+
+Simulation → **Load mesh…** (or drop the file onto the window) accepts
+**FBX, OBJ, glTF / GLB, STL, PLY, DAE (Collada) and 3MF**. The file is
+centred, scaled to radius 1 (then **Spawn radius**) and the spawn shape
+switches to:
+
+- **Mesh surface**: particles spread evenly over the surface (area-weighted
+  random triangles), so dense and coarse parts of the mesh get the same
+  density. The rest spring then holds the swarm in the mesh's shape, and all
+  forces, warps and displacement act on it as on the built-in shapes.
+  **Displace** pushes along the mesh's real surface normal (smooth normals:
+  coincident vertices are welded and face normals averaged), so bumps stay
+  continuous and follow ears, fingers and cavities instead of pointing away
+  from the centre.
+- **Mesh vertices**: particles sit on the vertices (cycled when there are
+  more particles than vertices). Point clouds (PLY without faces) use this.
+
+The **Mesh** preset is a good start: a strong rest spring keeps the shape
+intact, while a slow broad warp, small displacement and a little curl make
+it breathe. Raise Warp amount / Displace amount / Curl strength for more
+distortion, or Rest spring for less. (Loading a preset keeps the loaded file
+and its up axis.)
+
+**Mesh up axis** turns Z-up files (STL, CAD and 3D-print exports) upright.
+"Color by: Layer" gives a bottom-to-top gradient on meshes. Every object in
+the file is used, in its rest pose (no animation, materials or textures).
+glTF files must be self-contained (`.glb`, or `.gltf` with embedded data);
+Draco-compressed glTF is not supported. Limits: 4M triangles, 8M vertices.
+The last file is kept in the browser (IndexedDB) and restored on reload;
+presets store the spawn settings but not the file itself.
+
 ## Effects
 
 - **Bloom** (both modes): dual-filter downsample/upsample chain. Strength,
@@ -135,7 +167,8 @@ working exactly as before, and the graph is extra creative freedom on top.
   highlighted entry.
   Drag from a socket to link; drag a linked input away to unlink. Drag a node
   to move it, empty space or middle mouse to pan, wheel to zoom. X / Delete
-  removes the selected node, Ctrl+D duplicates it, Home frames everything.
+  removes the selected node, Ctrl+D duplicates it, Home frames everything,
+  **Tidy** re-stacks overlapping columns.
   Number fields scrub sideways (Shift = fine) or take typed values on click.
 - **Example** builds a small graph: bass → curl strength, slow LFO → hue of
   the high ramp color. **All params** adds one output node per parameter
@@ -231,6 +264,7 @@ src/
     composite.wgsl     offline: linear accumulation (motion blur), EXR half packing
   audio/analyzer.ts    audio input + band / envelope / onset analysis
   audio/modulation.ts  modulation slots → registry overrides
+  mesh/loader.ts       3D file → normalised triangles + area table (three.js loaders)
   nodes/types.ts       node types (sockets, settings, evaluation)
   nodes/graph.ts       graph model, evaluation → registry overrides, save/load
   nodes/editor.ts      DOM/SVG node editor

@@ -5,7 +5,8 @@
 export const PARAM_HINTS: Record<string, string> = {
   // Simulation
   count: 'How many particles, in millions. Changing it respawns everything. GPU cost grows roughly linearly.',
-  spawnShape: 'Where particles start (and return to with the rest spring): sphere surface, nested shells, a grid inside a sphere, a flat grid or a filled ball.',
+  spawnShape: 'Where particles start (and return to with the rest spring): sphere surface, nested shells, a grid on a sphere, a flat grid, a filled ball, or a loaded 3D file (Load mesh…): spread evenly over its surface, or placed on its vertices (point clouds).',
+  meshUpAxis: 'Which axis points up in the loaded file. Most FBX, OBJ and glTF files are Y up; STL and many CAD / 3D-print files are Z up.',
   shells: 'Number of concentric layers for the shell and grid shapes.',
   spawnRadius: 'Size of the spawn shape (and of the rest shape the particles are pulled back to).',
   timeScale: 'Speed of the simulation clock. 0 freezes motion, 2 runs twice as fast. Does not change the look of a single frame.',

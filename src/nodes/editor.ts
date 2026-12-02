@@ -41,6 +41,8 @@ const BUTTON_HINTS: Record<string, string> = {
   'render:start': 'Pick an output folder and render the sequence with the settings above.',
   'render:cancel': 'Stop the render after the current frame.',
   'render:markAudio': 'Set Audio start to the current playback position of the audio file.',
+  'mesh:load': 'Open a 3D file (FBX, OBJ, glTF/GLB, STL, PLY, DAE, 3MF) for the Mesh spawn shapes. You can also drop it onto the window.',
+  'mesh:clear': 'Forget the loaded 3D file.',
 };
 
 interface Field {
@@ -232,6 +234,7 @@ export class NodeEditor {
       btn('All params', () => this.addAllParams(), 'Add one node per parameter folder, plus Audio and Render Output'),
       btn('Example', () => this.loadExample(), 'Replace the graph with a small example'),
       btn('Frame', () => this.frameAll(), 'Fit all nodes (Home)'),
+      btn('Tidy', () => this.tidy(), 'Re-stack each column of nodes so none overlap'),
       btn('Clear', () => {
         if (this.graph.data.nodes.length && !confirm('Remove every node?')) return;
         this.graph.clear();
@@ -331,7 +334,7 @@ export class NodeEditor {
       if (!n) continue;
       this.buildNode(n);
       const hgt = this.views.get(n.id)!.el.offsetHeight;
-      y += hgt + 24;
+      y += hgt + 20;
       if (y > 700) {
         x += 230;
         y = 0;
@@ -373,15 +376,15 @@ export class NodeEditor {
   private buildNode(n: GraphNode): void {
     const t = NODE_TYPE.get(n.type);
     if (!t) return;
-    const el = h('div', 'ne-node');
+    const el = h('div', `ne-node ne-cat-${t.category.toLowerCase()}`);
     el.dataset.id = n.id;
     el.style.left = `${n.x}px`;
     el.style.top = `${n.y}px`;
     if (n.id === this.selected) el.classList.add('ne-selected');
     const view: NodeView = { el, readouts: [], fields: [] };
 
-    const head = h('div', `ne-head ne-cat-${t.category.toLowerCase()}`);
-    head.append(h('span', 'ne-head-title', nodeTitle(n, this.registry)));
+    const head = h('div', 'ne-head');
+    head.append(h('span', 'ne-head-title', nodeTitle(n, this.registry)), h('span', 'ne-head-cat', t.category));
     head.title = nodeHint(n.type, typeof t.title === 'string' ? t.title : undefined);
     const del = h('button', 'ne-del', '×');
     del.title = 'Delete node';
@@ -915,6 +918,28 @@ export class NodeEditor {
     this.buildNode(n);
     this.select(n.id);
     this.drawLinks();
+    this.hooks.onChange();
+  }
+
+  /** Groups nodes into columns by x and re-stacks each column top-down without overlaps. */
+  tidy(): void {
+    const nodes = [...this.graph.data.nodes].sort((a, b) => a.x - b.x);
+    const columns: GraphNode[][] = [];
+    for (const n of nodes) {
+      const col = columns.find((c) => Math.abs(c[0].x - n.x) < 120);
+      if (col) col.push(n);
+      else columns.push([n]);
+    }
+    for (const col of columns) {
+      col.sort((a, b) => a.y - b.y);
+      let y = col[0].y;
+      for (const n of col) {
+        n.x = col[0].x;
+        n.y = Math.max(n.y, y);
+        y = n.y + (this.views.get(n.id)?.el.offsetHeight ?? 100) + 20;
+      }
+    }
+    this.rebuild();
     this.hooks.onChange();
   }
 
