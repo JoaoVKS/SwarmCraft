@@ -1,0 +1,61 @@
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  color: #ddd;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+
+#view {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: block;
+  cursor: grab;
+  touch-action: none;
+}
+
+#view:active {
+  cursor: grabbing;
+}
+
+#stats {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+  background: rgba(0, 0, 0, 0.55);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+#panel {
+  position: fixed;
+  top: 8px;
+  right: 8px;
+  width: 300px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+#errors {
+  position: fixed;
+  left: 8px;
+  bottom: 8px;
+  right: 320px;
+  max-height: 40vh;
+  overflow: auto;
+  padding: 8px 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  color: #ffb4b4;
+  background: rgba(60, 0, 0, 0.85);
+  border: 1px solid #a33;
+  border-radius: 4px;
+}

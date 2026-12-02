@@ -1,0 +1,176 @@
+// Shared by every shader. The `Params` struct (P) is generated from
+// src/params/defs.ts and prepended above this file.
+
+struct Frame {
+  viewProj: mat4x4f,
+  view: mat4x4f,
+  camPos: vec3f,
+  time: f32,
+  resolution: vec2f,
+  dt: f32,
+  count: u32,
+  projScale: vec2f, // proj[0][0], proj[1][1]
+  frame: u32,
+  seed: u32,
+  focus: f32,      // focus distance (view depth) for depth of field
+  trailHead: u32,  // ring-buffer slot written this frame
+  trailFill: u32,  // 1 = (re)initialise every trail slot
+  _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<uniform> F: Frame;
+
+const PI: f32 = 3.14159265359;
+const TAU: f32 = 6.28318530718;
+const ACCUM_SCALE: f32 = 4096.0;
+const IMMORTAL: f32 = 1e9;
+
+// 1D particle index from a (possibly 2D) dispatch of 256-wide workgroups.
+fn particleIndex(gid: vec3u, nwg: vec3u) -> u32 {
+  return gid.x + gid.y * nwg.x * 256u;
+}
+
+// ── Hashing ────────────────────────────────────────────────────────────────
+fn pcg(v: u32) -> u32 {
+  let state = v * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn rand01(x: u32) -> f32 {
+  return f32(pcg(x)) * (1.0 / 4294967296.0);
+}
+
+fn rand2(i: u32, salt: u32) -> f32 {
+  return rand01(pcg(i) ^ (salt * 2654435769u));
+}
+
+// ── Color ──────────────────────────────────────────────────────────────────
+fn srgbToLinear(c: vec3f) -> vec3f {
+  return pow(max(c, vec3f(0.0)), vec3f(2.2));
+}
+
+fn ramp(t: f32) -> vec3f {
+  let a = srgbToLinear(P.colorA);
+  let b = srgbToLinear(P.colorB);
+  let c = srgbToLinear(P.colorC);
+  let x = clamp(t, 0.0, 1.0);
+  if (x < 0.5) {
+    return mix(a, b, x * 2.0);
+  }
+  return mix(b, c, x * 2.0 - 1.0);
+}
+
+// p = (pos, age), v = (vel, life), r = (rest, layer)
+fn particleColor(i: u32, p: vec4f, v: vec4f, r: vec4f) -> vec3f {
+  var t: f32;
+  switch (u32(P.colorBy)) {
+    case 0u: { t = length(p.xyz - r.xyz); }
+    case 1u: { t = length(v.xyz); }
+    case 2u: { t = r.w; }
+    case 3u: { t = p.y * 0.5 + 0.5; }
+    default: { t = select(p.w * 0.1, p.w / v.w, v.w < IMMORTAL * 0.5); }
+  }
+  t = t * P.colorScale + P.colorOffset + (rand2(i, 7u) - 0.5) * P.colorJitter;
+  return ramp(t);
+}
+
+// ── Depth of field ─────────────────────────────────────────────────────────
+// Circle-of-confusion radius in pixels for a point at view depth d.
+// bokehSize is the blur of a point at infinity; nearer than focus grows fast.
+fn cocPx(d: f32) -> f32 {
+  let scale = F.resolution.y / 1080.0;
+  let k = abs(1.0 - F.focus / max(d, 1e-4));
+  return min(P.bokehSize * k, P.maxCoc) * scale;
+}
+
+// ── Particle helpers ───────────────────────────────────────────────────────
+fn lifeFor(i: u32, gen: u32) -> f32 {
+  if (P.lifetime <= 0.0) {
+    return IMMORTAL;
+  }
+  return P.lifetime * (1.0 - P.lifeJitter * rand2(i, gen * 3u + 11u));
+}
+
+fn restNormal(r: vec3f) -> vec3f {
+  if (u32(P.spawnShape) == 3u) {
+    return vec3f(0.0, 1.0, 0.0);
+  }
+  let l = length(r);
+  return select(vec3f(0.0, 1.0, 0.0), r / max(l, 1e-6), l > 1e-5);
+}
+
+// ── Simplex noise with analytic gradient ───────────────────────────────────
+// Port of Ashima Arts / Stefan Gustavson's webgl-noise (MIT).
+// Returns vec4(gradient.xyz, value), value roughly in [-1, 1].
+fn mod289_3(x: vec3f) -> vec3f { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+fn mod289_4(x: vec4f) -> vec4f { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+fn permute4(x: vec4f) -> vec4f { return mod289_4(((x * 34.0) + 10.0) * x); }
+fn taylorInvSqrt4(r: vec4f) -> vec4f { return 1.79284291400159 - 0.85373472095314 * r; }
+
+fn snoiseGrad(v: vec3f) -> vec4f {
+  let C = vec2f(1.0 / 6.0, 1.0 / 3.0);
+  let D = vec4f(0.0, 0.5, 1.0, 2.0);
+
+  var i = floor(v + dot(v, C.yyy));
+  let x0 = v - i + dot(i, C.xxx);
+
+  let g = step(x0.yzx, x0.xyz);
+  let l = 1.0 - g;
+  let i1 = min(g.xyz, l.zxy);
+  let i2 = max(g.xyz, l.zxy);
+
+  let x1 = x0 - i1 + C.xxx;
+  let x2 = x0 - i2 + C.yyy;
+  let x3 = x0 - D.yyy;
+
+  i = mod289_3(i);
+  let p = permute4(permute4(permute4(
+            i.z + vec4f(0.0, i1.z, i2.z, 1.0))
+          + i.y + vec4f(0.0, i1.y, i2.y, 1.0))
+          + i.x + vec4f(0.0, i1.x, i2.x, 1.0));
+
+  let n_ = 0.142857142857;
+  let ns = n_ * D.wyz - D.xzx;
+
+  let j = p - 49.0 * floor(p * ns.z * ns.z);
+  let x_ = floor(j * ns.z);
+  let y_ = floor(j - 7.0 * x_);
+
+  let x = x_ * ns.x + ns.yyyy;
+  let y = y_ * ns.x + ns.yyyy;
+  let h = 1.0 - abs(x) - abs(y);
+
+  let b0 = vec4f(x.xy, y.xy);
+  let b1 = vec4f(x.zw, y.zw);
+  let s0 = floor(b0) * 2.0 + 1.0;
+  let s1 = floor(b1) * 2.0 + 1.0;
+  let sh = -step(h, vec4f(0.0));
+
+  let a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+  let a1 = b1.xzyw + s1.xzyw * sh.zzww;
+
+  var p0 = vec3f(a0.xy, h.x);
+  var p1 = vec3f(a0.zw, h.y);
+  var p2 = vec3f(a1.xy, h.z);
+  var p3 = vec3f(a1.zw, h.w);
+
+  let norm = taylorInvSqrt4(vec4f(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+  p0 *= norm.x;
+  p1 *= norm.y;
+  p2 *= norm.z;
+  p3 *= norm.w;
+
+  let m = max(0.5 - vec4f(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), vec4f(0.0));
+  let m2 = m * m;
+  let m4 = m2 * m2;
+  let pdotx = vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3));
+
+  let temp = m2 * m * pdotx;
+  var grad = -8.0 * (temp.x * x0 + temp.y * x1 + temp.z * x2 + temp.w * x3);
+  grad += m4.x * p0 + m4.y * p1 + m4.z * p2 + m4.w * p3;
+  grad *= 105.0;
+
+  return vec4f(grad, 105.0 * dot(m4, pdotx));
+}

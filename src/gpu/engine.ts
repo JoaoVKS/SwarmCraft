@@ -1,0 +1,979 @@
+import type { CameraMatrices } from '../camera';
+import type { ParamRegistry } from '../params/registry';
+import type { ShaderSources } from '../shaders/index';
+import type { GpuContext } from './device';
+
+/**
+ * Owns every GPU resource and records one frame:
+ *
+ *   sim pass      init (on respawn) + N × simulate + trail record   [timestamps 0,1]
+ *   Lit mode:     particle discs -> G-buffer (render)                [2,3]
+ *                 screen-space shading -> hdrA (compute)             [4,5]
+ *   Glow mode:    splat into u32 accumulation (compute)              [2,3]
+ *                 resolve accumulation -> hdrA (compute)             [4,5]
+ *     … or with depth of field: CoC-sized bokeh sprites -> hdrA (render, additive)
+ *   trails        ribbons, additive into hdrA (render)
+ *   Lit + DoF     gather blur hdrA -> hdrB (compute)
+ *   bloom         downsample / upsample chain from the current HDR (compute)
+ *   present       bloom + tonemap -> canvas (render)                 [6,7]
+ */
+
+const WORKGROUP = 256;
+const FRAME_BYTES = 192;
+const BLOOM_MAX_LEVELS = 6;
+const TS_COUNT = 8;
+
+export interface FrameOptions {
+  /** Overrides the live "Substeps" parameter. */
+  substeps?: number;
+  /** Offline rendering: ignore the Paused toggle. */
+  offline?: boolean;
+  /** Only advance the simulation; skip all rendering. */
+  simOnly?: boolean;
+  /** Read the final image back to the CPU. */
+  capture?: boolean;
+}
+
+export interface GpuTimings {
+  sim: number;
+  render: number;
+  total: number;
+}
+
+/** Options for one particle-cache frame (see export.wgsl and the Blender add-on). */
+export interface CacheOptions {
+  /** 0 float32, 1 16-bit quantized to the bounding box, 2 float16 */
+  format: 0 | 1 | 2;
+  stride: number;
+  color: boolean;
+  velocity: boolean;
+  ageLayer: boolean;
+  frame: number;
+  time: number;
+}
+
+const CACHE_FLAG_COLOR = 1;
+const CACHE_FLAG_VELOCITY = 2;
+const CACHE_FLAG_AGE_LAYER = 4;
+const CACHE_HEADER_BYTES = 64;
+
+interface Pipelines {
+  bounds: GPUComputePipeline;
+  packPos: GPUComputePipeline;
+  packColor: GPUComputePipeline;
+  packVel: GPUComputePipeline;
+  packAge: GPUComputePipeline;
+  init: GPUComputePipeline;
+  simulate: GPUComputePipeline;
+  lit: GPURenderPipeline;
+  shade: GPUComputePipeline;
+  splat: GPUComputePipeline;
+  resolve: GPUComputePipeline;
+  present: GPURenderPipeline;
+  bokeh: GPURenderPipeline;
+  trailRecord: GPUComputePipeline;
+  trailDraw: GPURenderPipeline;
+  dof: GPUComputePipeline;
+  bloomDownFirst: GPUComputePipeline;
+  bloomDown: GPUComputePipeline;
+  bloomUp: GPUComputePipeline;
+}
+
+interface BindGroups {
+  sim: GPUBindGroup;
+  draw: GPUBindGroup;
+  splat: GPUBindGroup;
+  resolve: GPUBindGroup;
+  shade: GPUBindGroup;
+  trailRW: GPUBindGroup;
+  trailRO: GPUBindGroup;
+  dof: GPUBindGroup;
+  /** Index 0 reads hdrA, index 1 reads hdrB. */
+  present: [GPUBindGroup, GPUBindGroup];
+  bloomFirst: [GPUBindGroup, GPUBindGroup];
+  bloomDown: GPUBindGroup[]; // level i (>= 1)
+  bloomUp: GPUBindGroup[]; // level i (< levels-1)
+}
+
+export class Engine {
+  readonly device: GPUDevice;
+  readonly maxParticles: number;
+  count = 0;
+  width = 0;
+  height = 0;
+  simTime = 0;
+  frameIndex = 0;
+  /** Smoothed GPU timings in ms (0 when timestamp queries are unavailable). */
+  readonly timings: GpuTimings = { sim: 0, render: 0, total: 0 };
+  /** Most recent unsmoothed GPU total, for benchmarking. */
+  lastGpuTotal = 0;
+
+  private readonly ctx: GPUCanvasContext;
+  private readonly format: GPUTextureFormat;
+  private readonly paramsBuf: GPUBuffer;
+  private readonly paramsData: Float32Array;
+  private readonly frameBuf: GPUBuffer;
+  private readonly frameData = new ArrayBuffer(FRAME_BYTES);
+  private readonly frameF32 = new Float32Array(this.frameData);
+  private readonly frameU32 = new Uint32Array(this.frameData);
+
+  private readonly bgl: Record<
+    'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom',
+    GPUBindGroupLayout
+  >;
+  private readonly linearSampler: GPUSampler;
+  private hdrB?: GPUTexture;
+  private bloomDown: GPUTexture[] = [];
+  private bloomUp: GPUTexture[] = [];
+  private trails?: GPUBuffer;
+  private trailCount = -1;
+  private trailLength = -1;
+  private trailHead = 0;
+  private trailFill = true;
+  private readonly exportParams: GPUBuffer;
+  private readonly bboxBuf: GPUBuffer;
+  private exportOut?: GPUBuffer;
+  private pipes: Pipelines | null = null;
+  private groups: BindGroups | null = null;
+
+  private pos?: GPUBuffer;
+  private vel?: GPUBuffer;
+  private rest?: GPUBuffer;
+  private albedo?: GPUTexture;
+  private viewDepth?: GPUTexture;
+  private depth?: GPUTexture;
+  private hdr?: GPUTexture;
+  private accum?: GPUBuffer;
+  private needInit = true;
+
+  private readonly querySet?: GPUQuerySet;
+  private readonly tsResolve?: GPUBuffer;
+  private readonly tsRead?: GPUBuffer;
+  private tsBusy = false;
+
+  constructor(gpu: GpuContext, private readonly registry: ParamRegistry) {
+    this.device = gpu.device;
+    this.ctx = gpu.context;
+    this.format = gpu.format;
+    this.maxParticles = gpu.maxParticles;
+    const d = this.device;
+
+    this.paramsData = new Float32Array(registry.byteSize / 4);
+    this.paramsBuf = d.createBuffer({
+      label: 'params',
+      size: registry.byteSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.frameBuf = d.createBuffer({
+      label: 'frame',
+      size: FRAME_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const C = GPUShaderStage.COMPUTE;
+    const V = GPUShaderStage.VERTEX;
+    const Fr = GPUShaderStage.FRAGMENT;
+    const uniform = (binding: number, visibility: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility,
+      buffer: { type: 'uniform' },
+    });
+    const storage = (binding: number, visibility: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility,
+      buffer: { type },
+    });
+    const hdrStore = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: C,
+      storageTexture: { access: 'write-only', format: 'rgba16float' },
+    });
+
+    this.bgl = {
+      sim: d.createBindGroupLayout({
+        label: 'sim',
+        entries: [uniform(0, C), uniform(1, C), storage(2, C, 'storage'), storage(3, C, 'storage'), storage(4, C, 'storage')],
+      }),
+      draw: d.createBindGroupLayout({
+        label: 'draw',
+        entries: [
+          uniform(0, C | V | Fr),
+          uniform(1, C | V | Fr),
+          storage(2, C | V, 'read-only-storage'),
+          storage(3, C | V, 'read-only-storage'),
+          storage(4, C | V, 'read-only-storage'),
+        ],
+      }),
+      splat: d.createBindGroupLayout({ label: 'splat', entries: [storage(0, C, 'storage')] }),
+      resolve: d.createBindGroupLayout({
+        label: 'resolve',
+        entries: [storage(0, C, 'read-only-storage'), hdrStore(1)],
+      }),
+      shade: d.createBindGroupLayout({
+        label: 'shade',
+        entries: [
+          { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 1, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          hdrStore(2),
+        ],
+      }),
+      present: d.createBindGroupLayout({
+        label: 'present',
+        entries: [
+          { binding: 0, visibility: Fr, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 1, visibility: Fr, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: Fr, sampler: { type: 'filtering' } },
+        ],
+      }),
+      trailRW: d.createBindGroupLayout({ label: 'trailRW', entries: [storage(0, C, 'storage')] }),
+      trailRO: d.createBindGroupLayout({ label: 'trailRO', entries: [storage(0, V, 'read-only-storage')] }),
+      dof: d.createBindGroupLayout({
+        label: 'dof',
+        entries: [
+          { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 1, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          hdrStore(2),
+        ],
+      }),
+      bloom: d.createBindGroupLayout({
+        label: 'bloom',
+        entries: [
+          { binding: 0, visibility: C, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: C, texture: { sampleType: 'float' } },
+          hdrStore(2),
+          { binding: 3, visibility: C, sampler: { type: 'filtering' } },
+        ],
+      }),
+      export: d.createBindGroupLayout({
+        label: 'export',
+        entries: [uniform(0, C), storage(1, C, 'storage'), storage(2, C, 'storage')],
+      }),
+    };
+
+    this.linearSampler = d.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
+    this.exportParams = d.createBuffer({
+      label: 'exportParams',
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.bboxBuf = d.createBuffer({
+      label: 'bbox',
+      size: 32,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+
+    if (gpu.hasTimestamps) {
+      this.querySet = d.createQuerySet({ type: 'timestamp', count: TS_COUNT });
+      this.tsResolve = d.createBuffer({
+        size: TS_COUNT * 8,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this.tsRead = d.createBuffer({
+        size: TS_COUNT * 8,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      });
+    }
+  }
+
+  /**
+   * (Re)compiles every pipeline. On any error the previous pipelines stay
+   * active and the error text is returned, so a typo while live-editing a
+   * shader never kills the running simulation.
+   */
+  async buildPipelines(src: ShaderSources): Promise<string | null> {
+    const d = this.device;
+    const prelude = this.registry.wgslStruct() + src.common;
+    const errors: string[] = [];
+
+    const moduleFor = async (name: string, body: string) => {
+      const code = prelude + '\n' + body;
+      const module = d.createShaderModule({ label: name, code });
+      const info = await module.getCompilationInfo();
+      const preludeLines = prelude.split('\n').length;
+      for (const m of info.messages) {
+        if (m.type !== 'error') continue;
+        const inBody = m.lineNum > preludeLines;
+        const where = inBody ? `${name}.wgsl:${m.lineNum - preludeLines}` : `common.wgsl/params:${m.lineNum}`;
+        errors.push(`${where}:${m.linePos}  ${m.message}`);
+      }
+      return module;
+    };
+
+    const layout = (...groups: GPUBindGroupLayout[]) => d.createPipelineLayout({ bindGroupLayouts: groups });
+    const compute = async (name: string, body: string, pl: GPUPipelineLayout) =>
+      d.createComputePipelineAsync({
+        label: name,
+        layout: pl,
+        compute: { module: await moduleFor(name, body), entryPoint: 'main' },
+      });
+
+    try {
+      const b = this.bgl;
+      const litModule = await moduleFor('litDraw', src.litDraw);
+      const presentModule = await moduleFor('present', src.present);
+      const exportModule = await moduleFor('export', src.exportCache);
+      const exportLayout = layout(b.draw, b.export);
+      const exportEntry = (entryPoint: string) =>
+        d.createComputePipelineAsync({
+          label: `export.${entryPoint}`,
+          layout: exportLayout,
+          compute: { module: exportModule, entryPoint },
+        });
+      const [bounds, packPos, packColor, packVel, packAge] = await Promise.all([
+        exportEntry('bounds'),
+        exportEntry('packPos'),
+        exportEntry('packColor'),
+        exportEntry('packVel'),
+        exportEntry('packAge'),
+      ]);
+      const [init, simulate, shade, splat, resolve, lit, present] = await Promise.all([
+        compute('init', src.init, layout(b.sim)),
+        compute('simulate', src.simulate, layout(b.sim)),
+        compute('shade', src.shade, layout(b.draw, b.shade)),
+        compute('splat', src.splat, layout(b.draw, b.splat)),
+        compute('resolve', src.resolve, layout(b.draw, b.resolve)),
+        d.createRenderPipelineAsync({
+          label: 'lit',
+          layout: layout(b.draw),
+          vertex: { module: litModule, entryPoint: 'vs' },
+          fragment: {
+            module: litModule,
+            entryPoint: 'fs',
+            targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+          },
+          primitive: { topology: 'triangle-list' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        d.createRenderPipelineAsync({
+          label: 'present',
+          layout: layout(b.draw, b.present),
+          vertex: { module: presentModule, entryPoint: 'vs' },
+          fragment: { module: presentModule, entryPoint: 'fs', targets: [{ format: this.format }] },
+          primitive: { topology: 'triangle-list' },
+        }),
+      ]);
+      const additive: GPUBlendState = {
+        color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+        alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+      };
+      const bokehModule = await moduleFor('bokeh', src.bokeh);
+      const trailDrawModule = await moduleFor('trailDraw', src.trailDraw);
+      const bloomModule = await moduleFor('bloom', src.bloom);
+      const bloomLayout = layout(b.draw, b.bloom);
+      const bloomEntry = (entryPoint: string) =>
+        d.createComputePipelineAsync({
+          label: `bloom.${entryPoint}`,
+          layout: bloomLayout,
+          compute: { module: bloomModule, entryPoint },
+        });
+      const [bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp] = await Promise.all([
+        d.createRenderPipelineAsync({
+          label: 'bokeh',
+          layout: layout(b.draw),
+          vertex: { module: bokehModule, entryPoint: 'vs' },
+          fragment: { module: bokehModule, entryPoint: 'fs', targets: [{ format: 'rgba16float', blend: additive }] },
+          primitive: { topology: 'triangle-list' },
+        }),
+        d.createRenderPipelineAsync({
+          label: 'trailDraw',
+          layout: layout(b.draw, b.trailRO),
+          vertex: { module: trailDrawModule, entryPoint: 'vs' },
+          fragment: { module: trailDrawModule, entryPoint: 'fs', targets: [{ format: 'rgba16float', blend: additive }] },
+          primitive: { topology: 'triangle-list' },
+        }),
+        compute('trailRecord', src.trailRecord, layout(b.draw, b.trailRW)),
+        compute('dof', src.dof, layout(b.draw, b.dof)),
+        bloomEntry('downFirst'),
+        bloomEntry('downRest'),
+        bloomEntry('up'),
+      ]);
+
+      if (errors.length) return errors.join('\n');
+      this.pipes = {
+        init, simulate, shade, splat, resolve, lit, present, bounds, packPos, packColor, packVel, packAge,
+        bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp,
+      };
+      return null;
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : String(e));
+      return errors.join('\n');
+    }
+  }
+
+  get ready(): boolean {
+    return this.pipes !== null;
+  }
+
+  respawn(): void {
+    this.needInit = true;
+  }
+
+  /** Allocates particle buffers for `n` particles (clamped to the GPU limit). */
+  setCount(n: number): void {
+    n = Math.max(1, Math.min(Math.round(n), this.maxParticles));
+    if (n === this.count) return;
+    this.pos?.destroy();
+    this.vel?.destroy();
+    this.rest?.destroy();
+    const mk = (label: string) =>
+      this.device.createBuffer({ label, size: n * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.pos = mk('pos');
+    this.vel = mk('vel');
+    this.rest = mk('rest');
+    this.count = n;
+    this.needInit = true;
+    this.groups = null;
+  }
+
+  /** Debug: reads the first `n` particles back to the CPU. */
+  async readParticles(n = 1024): Promise<{ pos: Float32Array; vel: Float32Array; rest: Float32Array }> {
+    n = Math.min(n, this.count);
+    const bytes = n * 16;
+    const d = this.device;
+    const read = (src: GPUBuffer) => {
+      const dst = d.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      const enc = d.createCommandEncoder();
+      enc.copyBufferToBuffer(src, 0, dst, 0, bytes);
+      d.queue.submit([enc.finish()]);
+      return dst.mapAsync(GPUMapMode.READ).then(() => {
+        const out = new Float32Array(dst.getMappedRange().slice(0));
+        dst.destroy();
+        return out;
+      });
+    };
+    const [pos, vel, rest] = await Promise.all([read(this.pos!), read(this.vel!), read(this.rest!)]);
+    return { pos, vel, rest };
+  }
+
+  /** Allocates screen-sized targets. */
+  setSize(w: number, h: number): void {
+    w = Math.max(1, Math.floor(w));
+    h = Math.max(1, Math.floor(h));
+    if (w === this.width && h === this.height) return;
+    for (const t of [this.albedo, this.viewDepth, this.depth, this.hdr, this.hdrB, ...this.bloomDown, ...this.bloomUp]) {
+      t?.destroy();
+    }
+    this.accum?.destroy();
+    const d = this.device;
+    const size = { width: w, height: h };
+    const RA = GPUTextureUsage.RENDER_ATTACHMENT;
+    const TB = GPUTextureUsage.TEXTURE_BINDING;
+    const SB = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC; // COPY_SRC: debug readback
+    this.albedo = d.createTexture({ label: 'albedo', size, format: 'rgba16float', usage: RA | TB });
+    this.viewDepth = d.createTexture({ label: 'viewDepth', size, format: 'r32float', usage: RA | TB });
+    this.depth = d.createTexture({ label: 'depth', size, format: 'depth24plus', usage: RA });
+    this.hdr = d.createTexture({ label: 'hdrA', size, format: 'rgba16float', usage: SB | TB | RA });
+    this.hdrB = d.createTexture({ label: 'hdrB', size, format: 'rgba16float', usage: SB | TB | RA });
+
+    // Bloom mip chain: level i is (w, h) / 2^(i+1).
+    const levels = Math.max(1, Math.min(BLOOM_MAX_LEVELS, Math.floor(Math.log2(Math.min(w, h))) - 2));
+    const mk = (label: string, i: number) =>
+      d.createTexture({
+        label: `${label}${i}`,
+        size: { width: Math.max(1, Math.ceil(w / 2 ** (i + 1))), height: Math.max(1, Math.ceil(h / 2 ** (i + 1))) },
+        format: 'rgba16float',
+        usage: SB | TB,
+      });
+    this.bloomDown = Array.from({ length: levels }, (_, i) => mk('bloomDown', i));
+    this.bloomUp = Array.from({ length: Math.max(0, levels - 1) }, (_, i) => mk('bloomUp', i));
+    this.accum = d.createBuffer({
+      label: 'accum',
+      size: w * h * 12,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.width = w;
+    this.height = h;
+    this.groups = null;
+  }
+
+  private buildGroups(): BindGroups {
+    if (!this.trails) this.ensureTrails();
+    const d = this.device;
+    const buf = (binding: number, buffer: GPUBuffer): GPUBindGroupEntry => ({ binding, resource: { buffer } });
+    const tex = (binding: number, t: GPUTexture): GPUBindGroupEntry => ({ binding, resource: t.createView() });
+    const samp = (binding: number): GPUBindGroupEntry => ({ binding, resource: this.linearSampler });
+    const particles = [buf(0, this.paramsBuf), buf(1, this.frameBuf), buf(2, this.pos!), buf(3, this.vel!), buf(4, this.rest!)];
+    const hdrs = [this.hdr!, this.hdrB!] as const;
+    const down = this.bloomDown;
+    const upT = this.bloomUp;
+    const bloomOut = upT[0] ?? down[0];
+    const bloomGroup = (src: GPUTexture, add: GPUTexture, dst: GPUTexture) =>
+      d.createBindGroup({ layout: this.bgl.bloom, entries: [tex(0, src), tex(1, add), tex(2, dst), samp(3)] });
+    const trails = this.trails!;
+    return {
+      sim: d.createBindGroup({ layout: this.bgl.sim, entries: particles }),
+      draw: d.createBindGroup({ layout: this.bgl.draw, entries: particles }),
+      splat: d.createBindGroup({ layout: this.bgl.splat, entries: [buf(0, this.accum!)] }),
+      resolve: d.createBindGroup({ layout: this.bgl.resolve, entries: [buf(0, this.accum!), tex(1, this.hdr!)] }),
+      shade: d.createBindGroup({
+        layout: this.bgl.shade,
+        entries: [tex(0, this.albedo!), tex(1, this.viewDepth!), tex(2, this.hdr!)],
+      }),
+      trailRW: d.createBindGroup({ layout: this.bgl.trailRW, entries: [buf(0, trails)] }),
+      trailRO: d.createBindGroup({ layout: this.bgl.trailRO, entries: [buf(0, trails)] }),
+      dof: d.createBindGroup({
+        layout: this.bgl.dof,
+        entries: [tex(0, this.hdr!), tex(1, this.viewDepth!), tex(2, this.hdrB!)],
+      }),
+      present: [0, 1].map((i) =>
+        d.createBindGroup({ layout: this.bgl.present, entries: [tex(0, hdrs[i]), tex(1, bloomOut), samp(2)] }),
+      ) as [GPUBindGroup, GPUBindGroup],
+      bloomFirst: [0, 1].map((i) => bloomGroup(hdrs[i], hdrs[i], down[0])) as [GPUBindGroup, GPUBindGroup],
+      bloomDown: down.map((t, i) => (i === 0 ? null! : bloomGroup(down[i - 1], down[i - 1], t))),
+      bloomUp: upT.map((t, i) => bloomGroup(i === upT.length - 1 ? down[i + 1] : upT[i + 1], down[i], t)),
+    };
+  }
+
+  /** (Re)allocates the trail ring buffers when the trail settings change. */
+  private ensureTrails(): void {
+    const n = Math.max(0, Math.round(this.registry.num('trailCount')));
+    const len = Math.max(2, Math.round(this.registry.num('trailLength')));
+    if (n === this.trailCount && len === this.trailLength && this.trails) return;
+    this.trails?.destroy();
+    this.trails = this.device.createBuffer({
+      label: 'trails',
+      size: Math.max(1, n * len) * 16,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.trailCount = n;
+    this.trailLength = len;
+    this.trailHead = 0;
+    this.trailFill = true;
+    this.groups = null;
+  }
+
+  private focusDistance(cam: CameraMatrices): number {
+    return this.registry.bool('autoFocus') ? cam.distance : this.registry.num('focusDistance');
+  }
+
+  private writeFrame(cam: CameraMatrices, dt: number): void {
+    const f = this.frameF32;
+    const u = this.frameU32;
+    f.set(cam.viewProj, 0);
+    f.set(cam.view, 16);
+    f[32] = cam.eye[0];
+    f[33] = cam.eye[1];
+    f[34] = cam.eye[2];
+    f[35] = this.simTime;
+    f[36] = this.width;
+    f[37] = this.height;
+    f[38] = dt;
+    u[39] = this.count;
+    f[40] = cam.projScale[0];
+    f[41] = cam.projScale[1];
+    u[42] = this.frameIndex;
+    u[43] = 0;
+    f[44] = this.focusDistance(cam);
+    u[45] = this.trailHead;
+    u[46] = this.trailFill ? 1 : 0;
+    u[47] = 0;
+    this.device.queue.writeBuffer(this.frameBuf, 0, this.frameData);
+  }
+
+  private dispatchParticles(pass: GPUComputePassEncoder): void {
+    this.dispatchThreads(pass, this.count);
+  }
+
+  /** 1D dispatch of `n` threads, folded into 2D past the per-dimension limit. */
+  private dispatchThreads(pass: GPUComputePassEncoder, n: number): void {
+    const groups = Math.max(1, Math.ceil(n / WORKGROUP));
+    const x = Math.min(groups, this.device.limits.maxComputeWorkgroupsPerDimension);
+    pass.dispatchWorkgroups(x, Math.ceil(groups / x));
+  }
+
+  /**
+   * Packs the current particle state into one .ptc cache file (header + payload).
+   * Call right after `frame()` so it captures that frame's state.
+   *
+   * Layout (little-endian), every section padded to 4 bytes:
+   *   0  'PTC1'  | 4 version u32 | 8 count u32 | 12 posFormat u32 | 16 flags u32
+   *   20 frame u32 | 24 stride u32 | 28 reserved | 32 bboxMin 3×f32 | 44 bboxMax 3×f32
+   *   56 time f32 | 60 reserved
+   *   64 positions: f32×3 | u16×3 (quantized to bbox) | f16×3
+   *      [flags&1] color u8×3 (sRGB)   [flags&2] velocity f16×3
+   *      [flags&4] (age seconds, layer 0..1) f16×2
+   */
+  async exportCache(o: CacheOptions): Promise<Uint8Array> {
+    if (!this.pipes || !this.pos) throw new Error('Engine is not ready');
+    const d = this.device;
+    const stride = Math.max(1, Math.floor(o.stride));
+    const n = Math.ceil(this.count / stride);
+    const n3 = n * 3;
+
+    // Section sizes in u32 words.
+    const posWords = o.format === 0 ? n3 : Math.ceil(n3 / 2);
+    const colorWords = o.color ? Math.ceil(n3 / 4) : 0;
+    const velWords = o.velocity ? Math.ceil(n3 / 2) : 0;
+    const ageWords = o.ageLayer ? n : 0;
+    const posOffset = 0;
+    const colorOffset = posOffset + posWords;
+    const velOffset = colorOffset + colorWords;
+    const ageOffset = velOffset + velWords;
+    const totalWords = ageOffset + ageWords;
+    const payloadBytes = totalWords * 4;
+
+    if (!this.exportOut || this.exportOut.size < payloadBytes) {
+      this.exportOut?.destroy();
+      this.exportOut = d.createBuffer({
+        label: 'exportOut',
+        size: payloadBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      });
+    }
+    d.queue.writeBuffer(
+      this.exportParams,
+      0,
+      new Uint32Array([n, stride, o.format, posOffset, colorOffset, velOffset, ageOffset, 0]),
+    );
+    d.queue.writeBuffer(this.bboxBuf, 0, new Uint32Array([0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 0, 0]));
+
+    const groups = this.groups ?? (this.groups = this.buildGroups());
+    const exportGroup = d.createBindGroup({
+      layout: this.bgl.export,
+      entries: [
+        { binding: 0, resource: { buffer: this.exportParams } },
+        { binding: 1, resource: { buffer: this.exportOut, size: payloadBytes } },
+        { binding: 2, resource: { buffer: this.bboxBuf } },
+      ],
+    });
+
+    const enc = d.createCommandEncoder({ label: 'export' });
+    const pass = enc.beginComputePass({ label: 'export' });
+    pass.setBindGroup(0, groups.draw);
+    pass.setBindGroup(1, exportGroup);
+    pass.setPipeline(this.pipes.bounds);
+    this.dispatchThreads(pass, n);
+    pass.setPipeline(this.pipes.packPos);
+    this.dispatchThreads(pass, posWords);
+    if (o.color) {
+      pass.setPipeline(this.pipes.packColor);
+      this.dispatchThreads(pass, colorWords);
+    }
+    if (o.velocity) {
+      pass.setPipeline(this.pipes.packVel);
+      this.dispatchThreads(pass, velWords);
+    }
+    if (o.ageLayer) {
+      pass.setPipeline(this.pipes.packAge);
+      this.dispatchThreads(pass, ageWords);
+    }
+    pass.end();
+
+    const read = d.createBuffer({ size: 32 + payloadBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    enc.copyBufferToBuffer(this.bboxBuf, 0, read, 0, 32);
+    enc.copyBufferToBuffer(this.exportOut, 0, read, 32, payloadBytes);
+    d.queue.submit([enc.finish()]);
+
+    await read.mapAsync(GPUMapMode.READ);
+    const mapped = read.getMappedRange();
+    const keys = new Uint32Array(mapped, 0, 6);
+    const keyToFloat = (k: number) => {
+      const u = k & 0x80000000 ? k & 0x7fffffff : ~k >>> 0;
+      return new Float32Array(new Uint32Array([u]).buffer)[0];
+    };
+    const bbox = Array.from(keys, keyToFloat);
+
+    const file = new Uint8Array(CACHE_HEADER_BYTES + payloadBytes);
+    file.set(new Uint8Array(mapped, 32, payloadBytes), CACHE_HEADER_BYTES);
+    read.unmap();
+    read.destroy();
+
+    const h = new DataView(file.buffer);
+    file.set([0x50, 0x54, 0x43, 0x31], 0); // 'PTC1'
+    h.setUint32(4, 1, true);
+    h.setUint32(8, n, true);
+    h.setUint32(12, o.format, true);
+    h.setUint32(
+      16,
+      (o.color ? CACHE_FLAG_COLOR : 0) | (o.velocity ? CACHE_FLAG_VELOCITY : 0) | (o.ageLayer ? CACHE_FLAG_AGE_LAYER : 0),
+      true,
+    );
+    h.setUint32(20, o.frame, true);
+    h.setUint32(24, stride, true);
+    for (let i = 0; i < 6; i++) h.setFloat32(32 + i * 4, bbox[i], true);
+    h.setFloat32(56, o.time, true);
+    return file;
+  }
+
+  private tsWrites(begin: number) {
+    return this.querySet
+      ? { querySet: this.querySet, beginningOfPassWriteIndex: begin, endOfPassWriteIndex: begin + 1 }
+      : undefined;
+  }
+
+  resetTime(): void {
+    this.simTime = 0;
+  }
+
+  /**
+   * Records and submits one frame. `dt` is seconds since the last frame.
+   * Returns the frame's pixels (tightly packed RGBA8) when `opts.capture` is set.
+   */
+  frame(cam: CameraMatrices, dt: number, opts: FrameOptions = {}): Promise<Uint8Array> | null {
+    if (!this.pipes || !this.pos || !this.hdr) return null;
+    const pipes = this.pipes;
+    this.ensureTrails();
+    const groups = (this.groups ??= this.buildGroups());
+    const reg = this.registry;
+    const d = this.device;
+
+    const paused = reg.bool('paused') && !opts.offline;
+    const substeps = Math.max(1, Math.round(opts.substeps ?? reg.num('substeps')));
+    const simDt = paused ? 0 : dt * reg.num('timeScale');
+    const stepDt = simDt / substeps;
+
+    // Trails: refill after a respawn, otherwise advance the ring buffer while time moves.
+    const trailsOn = this.trailCount > 0;
+    if (this.needInit) this.trailFill = true;
+    const recordTrails = trailsOn && (simDt > 0 || this.trailFill);
+    if (recordTrails && !this.trailFill) this.trailHead = (this.trailHead + 1) % this.trailLength;
+
+    reg.pack(this.paramsData);
+    d.queue.writeBuffer(this.paramsBuf, 0, this.paramsData);
+    this.writeFrame(cam, stepDt);
+
+    const enc = d.createCommandEncoder();
+
+    // ── Simulation ──
+    {
+      const pass = enc.beginComputePass({ label: 'sim', timestampWrites: this.tsWrites(0) });
+      pass.setBindGroup(0, groups.sim);
+      if (this.needInit) {
+        pass.setPipeline(pipes.init);
+        this.dispatchParticles(pass);
+        this.needInit = false;
+      }
+      if (simDt > 0) {
+        pass.setPipeline(pipes.simulate);
+        for (let s = 0; s < substeps; s++) this.dispatchParticles(pass);
+      }
+      if (recordTrails) {
+        pass.setPipeline(pipes.trailRecord);
+        pass.setBindGroup(0, groups.draw);
+        pass.setBindGroup(1, groups.trailRW);
+        this.dispatchThreads(pass, this.trailCount);
+        this.trailFill = false;
+      }
+      pass.end();
+    }
+
+    if (opts.simOnly) {
+      d.queue.submit([enc.finish()]);
+      this.simTime += simDt;
+      this.frameIndex++;
+      return null;
+    }
+
+    const tilesX = Math.ceil(this.width / 8);
+    const tilesY = Math.ceil(this.height / 8);
+    const lit = reg.num('renderMode') === 0;
+    const dof = reg.bool('dof');
+
+    if (!lit && dof) {
+      // ── Glow with depth of field: CoC-sized additive bokeh sprites ──
+      const bg = reg.values.background as { r: number; g: number; b: number };
+      const lin = (c: number) => Math.max(c, 0) ** 2.2;
+      const pass = enc.beginRenderPass({
+        label: 'bokeh',
+        colorAttachments: [
+          {
+            view: this.hdr.createView(),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: [lin(bg.r), lin(bg.g), lin(bg.b), 1],
+          },
+        ],
+        timestampWrites: this.tsWrites(2),
+      });
+      pass.setPipeline(pipes.bokeh);
+      pass.setBindGroup(0, groups.draw);
+      pass.draw(6, this.count);
+      pass.end();
+    } else if (lit) {
+      // ── Lit ──
+      const pass = enc.beginRenderPass({
+        label: 'lit-gbuffer',
+        colorAttachments: [
+          { view: this.albedo!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+          { view: this.viewDepth!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+        ],
+        depthStencilAttachment: {
+          view: this.depth!.createView(),
+          depthLoadOp: 'clear',
+          depthStoreOp: 'discard',
+          depthClearValue: 1,
+        },
+        timestampWrites: this.tsWrites(2),
+      });
+      pass.setPipeline(pipes.lit);
+      pass.setBindGroup(0, groups.draw);
+      pass.draw(6, this.count);
+      pass.end();
+
+      const shade = enc.beginComputePass({ label: 'shade', timestampWrites: this.tsWrites(4) });
+      shade.setPipeline(pipes.shade);
+      shade.setBindGroup(0, groups.draw);
+      shade.setBindGroup(1, groups.shade);
+      shade.dispatchWorkgroups(tilesX, tilesY);
+      shade.end();
+    } else {
+      // ── Glow ──
+      enc.clearBuffer(this.accum!);
+      const splat = enc.beginComputePass({ label: 'splat', timestampWrites: this.tsWrites(2) });
+      splat.setPipeline(pipes.splat);
+      splat.setBindGroup(0, groups.draw);
+      splat.setBindGroup(1, groups.splat);
+      this.dispatchParticles(splat);
+      splat.end();
+
+      const resolve = enc.beginComputePass({ label: 'resolve', timestampWrites: this.tsWrites(4) });
+      resolve.setPipeline(pipes.resolve);
+      resolve.setBindGroup(0, groups.draw);
+      resolve.setBindGroup(1, groups.resolve);
+      resolve.dispatchWorkgroups(tilesX, tilesY);
+      resolve.end();
+    }
+
+    // ── Trails (additive ribbons on top of the image) ──
+    if (trailsOn) {
+      const pass = enc.beginRenderPass({
+        label: 'trails',
+        colorAttachments: [{ view: this.hdr.createView(), loadOp: 'load', storeOp: 'store' }],
+      });
+      pass.setPipeline(pipes.trailDraw);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, groups.trailRO);
+      pass.draw((this.trailLength - 1) * 6, this.trailCount);
+      pass.end();
+    }
+
+    // ── Lit depth of field: hdrA -> hdrB ──
+    let current = 0; // 0 = hdrA, 1 = hdrB
+    if (lit && dof) {
+      const pass = enc.beginComputePass({ label: 'dof' });
+      pass.setPipeline(pipes.dof);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, groups.dof);
+      pass.dispatchWorkgroups(tilesX, tilesY);
+      pass.end();
+      current = 1;
+    }
+
+    // ── Bloom ──
+    if (reg.num('bloomStrength') > 0) {
+      const pass = enc.beginComputePass({ label: 'bloom' });
+      pass.setBindGroup(0, groups.draw);
+      const run = (pipe: GPUComputePipeline, group: GPUBindGroup, t: GPUTexture) => {
+        pass.setPipeline(pipe);
+        pass.setBindGroup(1, group);
+        pass.dispatchWorkgroups(Math.ceil(t.width / 8), Math.ceil(t.height / 8));
+      };
+      run(pipes.bloomDownFirst, groups.bloomFirst[current], this.bloomDown[0]);
+      for (let i = 1; i < this.bloomDown.length; i++) run(pipes.bloomDown, groups.bloomDown[i], this.bloomDown[i]);
+      for (let i = this.bloomUp.length - 1; i >= 0; i--) run(pipes.bloomUp, groups.bloomUp[i], this.bloomUp[i]);
+      pass.end();
+    }
+
+    // ── Present ──
+    const canvasTex = this.ctx.getCurrentTexture();
+    {
+      const pass = enc.beginRenderPass({
+        label: 'present',
+        colorAttachments: [
+          { view: canvasTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+        timestampWrites: this.tsWrites(6),
+      });
+      pass.setPipeline(pipes.present);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, groups.present[current]);
+      pass.draw(3);
+      pass.end();
+    }
+
+    // ── Capture (offline render) ──
+    let capture: { buf: GPUBuffer; bytesPerRow: number; w: number; h: number } | null = null;
+    if (opts.capture) {
+      const w = canvasTex.width;
+      const h = canvasTex.height;
+      const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
+      const buf = d.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      enc.copyTextureToBuffer({ texture: canvasTex }, { buffer: buf, bytesPerRow }, { width: w, height: h });
+      capture = { buf, bytesPerRow, w, h };
+    }
+
+    let readTimestamps = false;
+    if (this.querySet && this.tsResolve && this.tsRead) {
+      enc.resolveQuerySet(this.querySet, 0, TS_COUNT, this.tsResolve, 0);
+      if (!this.tsBusy) {
+        enc.copyBufferToBuffer(this.tsResolve, 0, this.tsRead, 0, TS_COUNT * 8);
+        readTimestamps = true;
+      }
+    }
+
+    d.queue.submit([enc.finish()]);
+    this.simTime += simDt;
+    this.frameIndex++;
+
+    if (readTimestamps) this.readTimestamps();
+    return capture ? this.unpackCapture(capture) : null;
+  }
+
+  /** Maps a captured frame and converts it to tightly packed RGBA8. */
+  private async unpackCapture(c: { buf: GPUBuffer; bytesPerRow: number; w: number; h: number }): Promise<Uint8Array> {
+    await c.buf.mapAsync(GPUMapMode.READ);
+    const src = new Uint8Array(c.buf.getMappedRange());
+    const out = new Uint8Array(c.w * c.h * 4);
+    const bgra = this.format === 'bgra8unorm';
+    for (let y = 0; y < c.h; y++) {
+      const row = src.subarray(y * c.bytesPerRow, y * c.bytesPerRow + c.w * 4);
+      const o = y * c.w * 4;
+      if (bgra) {
+        for (let x = 0; x < row.length; x += 4) {
+          out[o + x] = row[x + 2];
+          out[o + x + 1] = row[x + 1];
+          out[o + x + 2] = row[x];
+          out[o + x + 3] = 255;
+        }
+      } else {
+        out.set(row, o);
+      }
+    }
+    c.buf.unmap();
+    c.buf.destroy();
+    return out;
+  }
+
+  private readTimestamps(): void {
+    const buf = this.tsRead!;
+    this.tsBusy = true;
+    buf
+      .mapAsync(GPUMapMode.READ)
+      .then(() => {
+        const t = new BigUint64Array(buf.getMappedRange().slice(0));
+        buf.unmap();
+        const ms = (a: number, b: number) => {
+          const v = Number(t[b] - t[a]) / 1e6;
+          return v > 0 && v < 10_000 ? v : 0;
+        };
+        const sim = ms(0, 1);
+        const render = ms(2, 7);
+        const total = ms(0, 7);
+        const k = 0.1;
+        this.timings.sim += (sim - this.timings.sim) * k;
+        this.timings.render += (render - this.timings.render) * k;
+        this.timings.total += (total - this.timings.total) * k;
+        this.lastGpuTotal = total;
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.tsBusy = false;
+      });
+  }
+}
