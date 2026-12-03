@@ -29,12 +29,15 @@ export class OrbitCamera {
   distance = 5.2;
   fovY = (40 * Math.PI) / 180;
   readonly target: Vec3 = [0, 0, 0];
+  /** False ignores mouse input (an offline render owns the camera). */
+  enabled = true;
 
   constructor(private readonly el: HTMLElement) {
     let mode: 'orbit' | 'pan' | null = null;
     let lx = 0;
     let ly = 0;
     el.addEventListener('pointerdown', (e) => {
+      if (!this.enabled) return;
       mode = e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey) ? 'pan' : e.button === 0 ? 'orbit' : null;
       if (!mode) return;
       e.preventDefault();
@@ -43,7 +46,7 @@ export class OrbitCamera {
       el.setPointerCapture(e.pointerId);
     });
     el.addEventListener('pointermove', (e) => {
-      if (!mode) return;
+      if (!mode || !this.enabled) return;
       const dx = e.clientX - lx;
       const dy = e.clientY - ly;
       lx = e.clientX;
@@ -62,12 +65,17 @@ export class OrbitCamera {
       'wheel',
       (e) => {
         e.preventDefault();
+        if (!this.enabled) return;
         const k = e.shiftKey ? 0.0002 : 0.001;
-        this.distance = Math.max(0.1, Math.min(80, this.distance * Math.exp(e.deltaY * k)));
+        // Line / page deltas (Firefox, some mice) are converted to pixels.
+        const px = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
+        this.distance = Math.max(0.1, Math.min(80, this.distance * Math.exp(px * k)));
       },
       { passive: false },
     );
-    el.addEventListener('dblclick', () => this.reset());
+    el.addEventListener('dblclick', () => {
+      if (this.enabled) this.reset();
+    });
   }
 
   /** Moves the orbit target in the view plane so the scene follows the pointer. */

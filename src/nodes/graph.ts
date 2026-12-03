@@ -137,7 +137,8 @@ export class NodeGraph {
     const d = emptyData();
     if (typeof r.enabled === 'boolean') d.enabled = r.enabled;
     if (r.view && [r.view.x, r.view.y, r.view.zoom].every((v) => typeof v === 'number' && Number.isFinite(v))) {
-      d.view = { x: r.view.x, y: r.view.y, zoom: r.view.zoom };
+      // Same zoom range as the editor's wheel.
+      d.view = { x: r.view.x, y: r.view.y, zoom: Math.min(2, Math.max(0.25, r.view.zoom)) };
     }
     for (const n of Array.isArray(r.nodes) ? r.nodes : []) {
       const t = n && NODE_TYPE.get(n.type);

@@ -104,7 +104,13 @@ export function createPanel(
   /** True while pane.refresh() pushes values in (not a user edit). */
   let refreshing = false;
   const folders = new Map<string, ReturnType<typeof pane.addFolder>>();
-  const bindings = new Map<string, { label: string | null | undefined }>();
+  const bindings = new Map<string, { label: string | null | undefined; hidden: boolean }>();
+  /** Extra blades (buttons, readouts) that follow a parameter's visibility. */
+  const companions = new Map<string, { hidden: boolean }[]>();
+  const follow = (key: string, blade: { hidden: boolean }) => {
+    companions.set(key, [...(companions.get(key) ?? []), blade]);
+    return blade;
+  };
   for (const def of registry.defs) {
     let folder = folders.get(def.folder);
     if (!folder) {
@@ -126,7 +132,7 @@ export function createPanel(
       // Slider edits (not refreshes after a preset load) make the look "custom".
       if (!refreshing) setPreset('');
       hooks.onParamChange(def);
-      if (def.key === 'renderMode') syncModeFolders();
+      syncVisibility();
     });
     bindings.set(def.key, binding);
     const hint = PARAM_HINTS[def.key];
@@ -138,18 +144,18 @@ export function createPanel(
   if (simFolder) {
     let at = simFolder.children.findIndex((c) => 'key' in c && c.key === 'meshUpAxis');
     at = at >= 0 ? at : simFolder.children.length;
-    tip(
+    follow('meshUpAxis', tip(
       simFolder.addBinding(hooks.meshState, 'status', { label: 'Mesh', readonly: true, interval: 500, index: at }),
       'The loaded 3D file used by the "Mesh surface" / "Mesh vertices" spawn shapes. You can also drop a file onto the window.',
-    );
+    ));
     tip(
       simFolder.addButton({ title: 'Load mesh…', index: at + 1 }).on('click', () => hooks.onLoadMesh()),
       'Open a 3D file (FBX, OBJ, glTF/GLB, STL, PLY, DAE, 3MF) or drop one onto the window. Particles spawn on its surface and the rest spring holds them in its shape.',
     );
-    tip(
+    follow('meshUpAxis', tip(
       simFolder.addButton({ title: 'Clear mesh', index: at + 2 }).on('click', () => hooks.onClearMesh()),
       'Forget the loaded file (mesh shapes fall back to a sphere).',
-    );
+    ));
   }
 
   const renderFolder = folders.get(FOLDERS.RENDER);
@@ -157,10 +163,12 @@ export function createPanel(
     tip(renderFolder.addButton({ title: 'Choose folder & render' }).on('click', () => hooks.onRender()), 'Pick an output folder and render the image sequence with the settings above.');
     tip(renderFolder.addButton({ title: 'Cancel render' }).on('click', () => hooks.onCancelRender()), 'Stop the render after the current frame.');
     const startIndex = renderFolder.children.findIndex((c) => 'key' in c && c.key === 'outAudioStart');
-    renderFolder
-      .addButton({ title: 'Audio start = playback position', index: startIndex >= 0 ? startIndex + 1 : undefined })
-      .on('click', () => hooks.onMarkAudioStart())
-      .element.title = 'Set Audio start to where the audio file is playing right now. Turn sync off first so the whole file plays.';
+    follow('outAudioStart', tip(
+      renderFolder
+        .addButton({ title: 'Audio start = playback position', index: startIndex >= 0 ? startIndex + 1 : undefined })
+        .on('click', () => hooks.onMarkAudioStart()),
+      'Set Audio start to where the audio file is playing right now. Turn sync off first so the whole file plays.',
+    ));
   }
 
   const audioFolder = folders.get(FOLDERS.AUDIO);
@@ -205,14 +213,36 @@ export function createPanel(
     });
   }
 
-  function syncModeFolders() {
+  // Controls that do nothing with the current settings are hidden (base
+  // values, not node-driven ones, so rows don't flicker while modulated).
+  const v = registry.values;
+  const isMesh = () => v.spawnShape === 5 || v.spawnShape === 6;
+  const caching = () => !!v.cacheExport;
+  const shownWhen: Record<string, () => boolean> = {
+    shells: () => v.spawnShape === 1,
+    meshUpAxis: isMesh,
+    focusDistance: () => !v.autoFocus,
+    outAudioStart: () => !!v.outAudioSync,
+    cacheFormat: caching,
+    cacheStride: caching,
+    cacheColor: caching,
+    cacheVelocity: caching,
+    cacheAgeLayer: caching,
+  };
+  function syncVisibility() {
     const lit = registry.num('renderMode') === 0;
     const litFolder = folders.get(FOLDERS.LIT);
     const glowFolder = folders.get(FOLDERS.GLOW);
     if (litFolder) litFolder.hidden = !lit;
     if (glowFolder) glowFolder.hidden = lit;
+    for (const [key, shown] of Object.entries(shownWhen)) {
+      const hidden = !shown();
+      const b = bindings.get(key);
+      if (b && b.hidden !== hidden) b.hidden = hidden;
+      for (const c of companions.get(key) ?? []) if (c.hidden !== hidden) c.hidden = hidden;
+    }
   }
-  syncModeFolders();
+  syncVisibility();
 
   let driven = new Set<string>();
   return {
@@ -223,7 +253,7 @@ export function createPanel(
       } finally {
         refreshing = false;
       }
-      syncModeFolders();
+      syncVisibility();
     },
     setPreset,
     setDriven(keys) {

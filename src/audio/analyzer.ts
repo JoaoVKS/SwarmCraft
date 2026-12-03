@@ -315,7 +315,8 @@ export class AudioInput {
     const a = this.analyser;
     if (!a || !this.active || dt <= 0) return this.features;
     const el = this.element;
-    if (el && this.section) {
+    // A section starting past the end of the file would seek every frame: play it all.
+    if (el && this.section && !(el.duration <= this.section.start)) {
       const { start, end } = this.section;
       if (el.currentTime >= end || el.currentTime < start - 0.05 || el.ended) {
         el.currentTime = start;

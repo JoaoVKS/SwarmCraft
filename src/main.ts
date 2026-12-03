@@ -20,6 +20,7 @@ const STORAGE_KEY = 'swarmcraft.params.v1';
 const LEGACY_STORAGE_KEY = 'particles.params.v1';
 const MODS_KEY = 'swarmcraft.modulation.v1';
 const NODES_KEY = 'swarmcraft.nodes.v1';
+const AUDIO_EXTENSIONS = ['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'webm'];
 const SILENT: AudioFeatures = { level: 0, bass: 0, mid: 0, treble: 0, beat: 0 };
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
@@ -67,14 +68,19 @@ async function boot() {
   // ── Loaded 3D mesh (spawn shapes "Mesh surface" / "Mesh vertices") ──
   const NO_MESH = 'none';
   const meshState = { status: NO_MESH };
+  /** Bumped per load / clear, so a slow parse never replaces a newer mesh. */
+  let meshToken = 0;
   /**
    * Parses and uploads a 3D file. `select` switches the spawn shape to the
    * mesh (not done when restoring the last file on startup).
    */
   async function useMesh(name: string, data: ArrayBuffer, select: boolean) {
+    if (select && renderBusy('Loading a mesh')) return;
+    const token = ++meshToken;
     meshState.status = `loading ${name}…`;
     try {
       const mesh = await loadMesh(name, data);
+      if (token !== meshToken) return;
       engine.setMesh(mesh);
       meshState.status = `${name} · ${mesh.triangleCount.toLocaleString()} tris · ${mesh.vertexCount.toLocaleString()} verts`;
       if (select) {
@@ -85,6 +91,7 @@ async function boot() {
         await saveMeshFile(name, data).catch((e) => console.warn('[swarmcraft] could not store mesh', e));
       }
     } catch (e) {
+      if (token !== meshToken) return;
       meshState.status = 'none (failed to load)';
       showError(`Mesh ${name}: ${e instanceof Error ? e.message : e}`);
       console.error(e);
@@ -101,6 +108,8 @@ async function boot() {
     input.click();
   }
   function clearMesh() {
+    if (renderBusy('Clearing the mesh')) return;
+    meshToken++;
     engine.setMesh(null);
     meshState.status = NO_MESH;
     void clearMeshFile();
@@ -137,13 +146,34 @@ async function boot() {
   let graphTime = 0;
 
   let saveTimer = 0;
-  const scheduleSave = () => {
+  const saveNow = () => {
     clearTimeout(saveTimer);
-    saveTimer = window.setTimeout(() => {
+    saveTimer = 0;
+    try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(registry.snapshot()));
       localStorage.setItem(MODS_KEY, JSON.stringify(slots));
       localStorage.setItem(NODES_KEY, JSON.stringify(graph.toJSON()));
-    }, 300);
+    } catch (e) {
+      console.warn('[swarmcraft] could not save the session', e);
+    }
+  };
+  const scheduleSave = () => {
+    clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(saveNow, 300);
+  };
+  // An edit made just before closing the tab is not lost to the debounce.
+  window.addEventListener('pagehide', () => {
+    if (saveTimer) saveNow();
+  });
+
+  // ── Offline render state (declared early: the guards below use it) ──
+  let rendering = false;
+  let renderText = '';
+  /** True (and explains why) when `what` would disturb a running render. */
+  const renderBusy = (what: string) => {
+    if (!rendering) return false;
+    showError(`${what}: wait for the render to finish, or cancel it.`);
+    return true;
   };
 
   /**
@@ -169,7 +199,7 @@ async function boot() {
   let benchRunning = false;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   async function runBenchmark() {
-    if (benchRunning) return;
+    if (benchRunning || renderBusy('Benchmark')) return;
     benchRunning = true;
     const savedCount = registry.values.count;
     const sizes = [0.5, 1, 2, 5, 10, 20, 30].filter((m) => m * 1e6 <= engine.maxParticles);
@@ -200,11 +230,13 @@ async function boot() {
   }
 
   // ── Offline render ──
-  let rendering = false;
-  let renderText = '';
   const renderControl = { cancelled: false };
   async function startRender(sink?: OutputSink) {
     if (rendering) return;
+    if (benchRunning) {
+      showError('Render: wait for the benchmark to finish.');
+      return;
+    }
     if (!sink) {
       if (window.showDirectoryPicker) {
         try {
@@ -251,6 +283,8 @@ async function boot() {
       graph.evaluate({ time, dt, audio: features ?? SILENT });
     };
     rendering = true;
+    camera.enabled = false;
+    showError(null);
     registry.overrides.clear();
     registry.colorOverrides.clear();
     graph.reset();
@@ -278,6 +312,7 @@ async function boot() {
       console.error(e);
     } finally {
       rendering = false;
+      camera.enabled = true;
       registry.overrides.clear();
       registry.colorOverrides.clear();
       graph.reset();
@@ -288,6 +323,10 @@ async function boot() {
   function loadPreset(name: string) {
     const preset = PRESETS[name];
     if (!preset) return; // never fall through to a silent "reset to defaults"
+    if (renderBusy('Loading a preset')) {
+      panel.setPreset('');
+      return;
+    }
     const { camera: view, ...values } = preset;
     // Presets without a `modulation` entry keep the current slots. The mesh up
     // axis belongs to the loaded file, not to a look, so it is kept too.
@@ -303,8 +342,11 @@ async function boot() {
       scheduleSave();
     },
     onPreset: (name) => loadPreset(name),
-    onRespawn: () => engine.respawn(),
+    onRespawn() {
+      if (!renderBusy('Respawn')) engine.respawn();
+    },
     onResetDefaults() {
+      if (renderBusy('Reset')) return;
       applyValues({}, true);
       engine.respawn();
     },
@@ -319,6 +361,7 @@ async function boot() {
       setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
     },
     onImport() {
+      if (renderBusy('Import')) return;
       const input = document.createElement('input');
       input.type = 'file';
       input.accept = 'application/json,.json';
@@ -326,8 +369,14 @@ async function boot() {
         const file = input.files?.[0];
         if (!file) return;
         try {
-          applyValues(JSON.parse(await file.text()), true);
+          const data: unknown = JSON.parse(await file.text());
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw new Error(`${file.name} is not a SwarmCraft preset (expected a JSON object).`);
+          }
+          if (renderBusy('Import')) return;
+          applyValues(data as Record<string, unknown>, true);
           engine.respawn();
+          showError(null);
         } catch (e) {
           showError(`Could not read preset: ${e instanceof Error ? e.message : e}`);
         }
@@ -418,7 +467,8 @@ async function boot() {
     if (!file) return;
     const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
     if ((MESH_EXTENSIONS as readonly string[]).includes(ext)) await useMesh(file.name, await file.arrayBuffer(), true);
-    else if (file.type.startsWith('audio/')) await startAudio(() => audio.useFile(file));
+    // Some systems report no MIME type for e.g. .flac / .opus: fall back to the extension.
+    else if (file.type.startsWith('audio/') || AUDIO_EXTENSIONS.includes(ext)) await startAudio(() => audio.useFile(file));
     else showError(`Can't use ${file.name}: drop a 3D file (${MESH_EXTENSIONS.join(', ')}) or an audio file.`);
   });
 
