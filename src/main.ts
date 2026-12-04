@@ -7,7 +7,7 @@ import { Engine } from './gpu/engine';
 import { MESH_ACCEPT, MESH_EXTENSIONS, clearMeshFile, loadMesh, loadMeshFile, saveMeshFile } from './mesh/loader';
 import { NodeEditor } from './nodes/editor';
 import { NodeGraph } from './nodes/graph';
-import { PARAM_DEFS } from './params/defs';
+import { OUTPUT_SIZES, PARAM_DEFS } from './params/defs';
 import { PRESETS } from './params/presets';
 import { ParamRegistry } from './params/registry';
 import { renderSequence, renderSettings } from './render/offline';
@@ -20,12 +20,14 @@ const STORAGE_KEY = 'swarmcraft.params.v1';
 const LEGACY_STORAGE_KEY = 'particles.params.v1';
 const MODS_KEY = 'swarmcraft.modulation.v1';
 const NODES_KEY = 'swarmcraft.nodes.v1';
+const FRAME_GUIDE_KEY = 'swarmcraft.frameGuide.v1';
 const AUDIO_EXTENSIONS = ['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'webm'];
 const SILENT: AudioFeatures = { level: 0, bass: 0, mid: 0, treble: 0, beat: 0 };
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const statsEl = document.getElementById('stats')!;
 const errorsEl = document.getElementById('errors')!;
+const panelEl = document.getElementById('panel')!;
 
 function showError(text: string | null) {
   errorsEl.hidden = !text;
@@ -64,6 +66,53 @@ async function boot() {
   }
 
   const camera = new OrbitCamera(canvas);
+
+  // ── Render frame guide ──
+  // The live view widens its field of view so the whole output frame fits,
+  // and the frame's outline is drawn over it; outside is dimmed.
+  const frameGuide = { show: localStorage.getItem(FRAME_GUIDE_KEY) === '1' };
+  const frameEl = document.createElement('div');
+  frameEl.id = 'frame-guide';
+  frameEl.hidden = true;
+  const frameLabel = document.createElement('span');
+  frameEl.append(frameLabel);
+  canvas.after(frameEl);
+  let frameLayout = '';
+  /** Lays out the frame guide over the canvas and returns the camera's viewScale. */
+  function layoutFrameGuide(): number {
+    const r = canvas.getBoundingClientRect();
+    const [label, ow, oh] = OUTPUT_SIZES[registry.num('outSize')] ?? OUTPUT_SIZES[1];
+    // The frame stays centred on the canvas (the render's optical axis), so
+    // a tall slider panel on the right narrows the space it may use.
+    let availW = r.width;
+    const p = panelEl.getBoundingClientRect();
+    if (p.width > 0 && p.height > r.height * 0.4 && p.left < r.right) {
+      const cx = r.left + r.width / 2;
+      availW = 2 * Math.max(60, Math.min(cx - r.left, p.left - 12 - cx));
+    }
+    const margin = 0.92;
+    const fh = Math.max(1, Math.min(margin * r.height, (margin * availW * oh) / ow));
+    const fw = (fh * ow) / oh;
+    const text = `${label} · ${registry.num('outFps')} fps`;
+    const layout = `${r.left + (r.width - fw) / 2}|${r.top + (r.height - fh) / 2}|${fw}|${fh}|${text}`;
+    if (layout !== frameLayout) {
+      frameLayout = layout;
+      Object.assign(frameEl.style, {
+        left: `${r.left + (r.width - fw) / 2}px`,
+        top: `${r.top + (r.height - fh) / 2}px`,
+        width: `${fw}px`,
+        height: `${fh}px`,
+      });
+      frameLabel.textContent = text;
+    }
+    frameEl.hidden = false;
+    return r.height / fh;
+  }
+  const setFrameGuide = (show: boolean) => {
+    frameGuide.show = show;
+    localStorage.setItem(FRAME_GUIDE_KEY, show ? '1' : '0');
+    if (!show) frameEl.hidden = true;
+  };
 
   // ── Loaded 3D mesh (spawn shapes "Mesh surface" / "Mesh vertices") ──
   const NO_MESH = 'none';
@@ -284,6 +333,7 @@ async function boot() {
     };
     rendering = true;
     camera.enabled = false;
+    camera.viewScale = 1; // the output uses the camera's real field of view
     showError(null);
     registry.overrides.clear();
     registry.colorOverrides.clear();
@@ -397,6 +447,8 @@ async function boot() {
       applyValues({ outAudioStart: Math.round(pos * 100) / 100 }, false);
     },
     onToggleNodes: () => editor.toggle(),
+    onFrameGuide: () => setFrameGuide(frameGuide.show),
+    frameGuide,
     onLoadMesh: pickMesh,
     onClearMesh: clearMesh,
     meshState,
@@ -435,6 +487,10 @@ async function boot() {
     'render:start': panelHooks.onRender,
     'render:cancel': panelHooks.onCancelRender,
     'render:markAudio': panelHooks.onMarkAudioStart,
+    'render:frame': () => {
+      setFrameGuide(!frameGuide.show);
+      panel.refresh();
+    },
     respawn: panelHooks.onRespawn,
     reset: panelHooks.onResetDefaults,
     export: panelHooks.onExport,
@@ -562,6 +618,7 @@ async function boot() {
     editor.tick(now);
     audioState.status = audio.status;
 
+    camera.viewScale = frameGuide.show ? layoutFrameGuide() : 1;
     camera.update(dt, registry.num('autoRotate'));
     engine.frame(camera.matrices(w / h), dt);
 

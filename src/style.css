@@ -300,3 +300,24 @@ body {
 .nodes-only #view { height: calc(100vh - var(--ne-h, 42vh)); }
 .nodes-only .ne-root { left: 0; right: 0; bottom: 0; border-radius: 0; border-width: 1px 0 0; background: #0c0d12; backdrop-filter: none; }
 .nodes-only #errors { right: 8px; bottom: calc(var(--ne-h, 42vh) + 8px); }
+
+/* Render frame guide: the output frame over the viewport, outside dimmed. */
+#frame-guide {
+  position: fixed;
+  pointer-events: none;
+  outline: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.6);
+  /* Rule-of-thirds lines. */
+  background:
+    linear-gradient(to right, transparent calc(33.333% - 0.5px), rgba(255, 255, 255, 0.12) calc(33.333% - 0.5px), rgba(255, 255, 255, 0.12) calc(33.333% + 0.5px), transparent calc(33.333% + 0.5px), transparent calc(66.667% - 0.5px), rgba(255, 255, 255, 0.12) calc(66.667% - 0.5px), rgba(255, 255, 255, 0.12) calc(66.667% + 0.5px), transparent calc(66.667% + 0.5px)),
+    linear-gradient(to bottom, transparent calc(33.333% - 0.5px), rgba(255, 255, 255, 0.12) calc(33.333% - 0.5px), rgba(255, 255, 255, 0.12) calc(33.333% + 0.5px), transparent calc(33.333% + 0.5px), transparent calc(66.667% - 0.5px), rgba(255, 255, 255, 0.12) calc(66.667% - 0.5px), rgba(255, 255, 255, 0.12) calc(66.667% + 0.5px), transparent calc(66.667% + 0.5px));
+}
+#frame-guide > span {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  margin-bottom: 3px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.75);
+  white-space: nowrap;
+}

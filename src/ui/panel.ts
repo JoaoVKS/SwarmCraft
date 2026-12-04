@@ -18,6 +18,10 @@ export interface PanelHooks {
   /** Sets "Audio start" to the current playback position of the audio file. */
   onMarkAudioStart(): void;
   onToggleNodes(): void;
+  /** `frameGuide.show` was toggled in the panel. */
+  onFrameGuide(): void;
+  /** Render frame guide state (not a preset parameter: presets leave it alone). */
+  frameGuide: { show: boolean };
   /** Opens a 3D file for the mesh spawn shapes. */
   onLoadMesh(): void;
   onClearMesh(): void;
@@ -160,6 +164,10 @@ export function createPanel(
 
   const renderFolder = folders.get(FOLDERS.RENDER);
   if (renderFolder) {
+    tip(
+      renderFolder.addBinding(hooks.frameGuide, 'show', { label: 'Show render frame', index: 0 }).on('change', () => hooks.onFrameGuide()),
+      'Outline the output frame in the viewport (the view zooms out a little so the whole frame fits). Frame the shot with the camera, then render.',
+    );
     tip(renderFolder.addButton({ title: 'Choose folder & render' }).on('click', () => hooks.onRender()), 'Pick an output folder and render the image sequence with the settings above.');
     tip(renderFolder.addButton({ title: 'Cancel render' }).on('click', () => hooks.onCancelRender()), 'Stop the render after the current frame.');
     const startIndex = renderFolder.children.findIndex((c) => 'key' in c && c.key === 'outAudioStart');

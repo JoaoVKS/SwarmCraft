@@ -29,6 +29,12 @@ export class OrbitCamera {
   distance = 5.2;
   fovY = (40 * Math.PI) / 180;
   readonly target: Vec3 = [0, 0, 0];
+  /**
+   * Widens the live view (tangent of the half field of view × this) so the
+   * render frame guide can show the whole output frame with a margin. Always 1
+   * while rendering: the output uses `fovY` exactly.
+   */
+  viewScale = 1;
   /** False ignores mouse input (an offline render owns the camera). */
   enabled = true;
 
@@ -80,7 +86,7 @@ export class OrbitCamera {
 
   /** Moves the orbit target in the view plane so the scene follows the pointer. */
   pan(dxPx: number, dyPx: number): void {
-    const worldPerPx = (2 * this.distance * Math.tan(this.fovY / 2)) / Math.max(1, this.el.clientHeight);
+    const worldPerPx = (2 * this.distance * Math.tan(this.fovY / 2) * this.viewScale) / Math.max(1, this.el.clientHeight);
     const cp = Math.cos(this.pitch);
     const sp = Math.sin(this.pitch);
     const sy = Math.sin(this.yaw);
@@ -114,7 +120,8 @@ export class OrbitCamera {
       this.target[2] + this.distance * cp * Math.cos(this.yaw),
     ];
     const view = lookAt(eye, this.target, [0, 1, 0]);
-    const proj = perspective(this.fovY, aspect, 0.02, 200);
+    const fov = this.viewScale === 1 ? this.fovY : 2 * Math.atan(Math.tan(this.fovY / 2) * this.viewScale);
+    const proj = perspective(fov, aspect, 0.02, 200);
     return { view, viewProj: multiply(proj, view), eye, projScale: [proj[0], proj[5]], distance: this.distance };
   }
 }

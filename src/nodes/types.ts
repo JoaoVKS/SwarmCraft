@@ -507,6 +507,7 @@ export const NODE_TYPES: NodeType[] = [
     single: true,
     status: 'render',
     buttons: [
+      { label: 'Show / hide frame', action: 'render:frame' },
       { label: 'Choose folder & render', action: 'render:start' },
       { label: 'Cancel', action: 'render:cancel' },
       { label: 'Audio start = playback', action: 'render:markAudio' },

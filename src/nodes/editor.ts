@@ -38,6 +38,7 @@ const BUTTON_HINTS: Record<string, string> = {
   'audio:system': 'Capture system or tab audio: in the share picker, tick "Share system audio" or "Share tab audio".',
   'audio:file': 'Play an audio file in a loop and analyse it. Needed for audio-synced renders.',
   'audio:stop': 'Stop the audio input; Audio outputs fall to 0.',
+  'render:frame': 'Outline the output frame in the viewport, to frame the shot before rendering.',
   'render:start': 'Pick an output folder and render the sequence with the settings above.',
   'render:cancel': 'Stop the render after the current frame.',
   'render:markAudio': 'Set Audio start to the current playback position of the audio file.',
