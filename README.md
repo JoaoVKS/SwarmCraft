@@ -4,6 +4,8 @@ Real-time GPU particle simulation instrument, built on WebGPU + TypeScript.
 Everything (simulation and rendering) runs in WGSL compute/render shaders;
 the CPU only records a handful of commands per frame.
 
+**Live:** https://joaovks.github.io/SwarmCraft/ (needs a WebGPU browser: recent Chrome or Edge).
+
 ## Run
 
 ```

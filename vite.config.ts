@@ -43,6 +43,9 @@ function devExportWriter(): Plugin {
 }
 
 export default defineConfig({
+  // Relative asset URLs: the build works from any sub-path (GitHub Pages
+  // serves it at /SwarmCraft/).
+  base: './',
   plugins: [devExportWriter()],
   // `npm run preview` serves the production build (no dev-only endpoints);
   // allow ngrok tunnels to reach it.
