@@ -4,11 +4,13 @@ import { applyModulation, loadSlots, modulatable, newSlots } from './audio/modul
 import { OrbitCamera } from './camera';
 import { initGpu } from './gpu/device';
 import { Engine } from './gpu/engine';
-import { MESH_ACCEPT, MESH_EXTENSIONS, clearMeshFile, loadMesh, loadMeshFile, saveMeshFile, type MeshAnimation } from './mesh/loader';
+import { MESH_ACCEPT, MESH_EXTENSIONS, clearMeshFile, loadMesh, loadMeshFile, loadStoredFile, saveMeshFile, saveStoredFile, type MeshAnimation } from './mesh/loader';
+import { buildEnvMaps, builtinMatcap, decodeMatcap, parseHdr, skyEnvironment, studioEnvironment, type EnvMaps } from './gpu/environment';
 import { NodeEditor } from './nodes/editor';
 import { NodeGraph } from './nodes/graph';
 import { OUTPUT_SIZES, PARAM_DEFS } from './params/defs';
 import { PRESETS } from './params/presets';
+import { LIGHT_RIGS } from './params/lightRigs';
 import { ParamRegistry } from './params/registry';
 import { renderSequence, renderSettings } from './render/offline';
 import { devServerSink, directorySink, type OutputSink } from './render/sink';
@@ -201,6 +203,97 @@ async function boot() {
   }
   loadMeshFile()
     .then((f) => f && useMesh(f.name, f.data, false))
+    .catch(() => {});
+
+  // ── Environment (HDRI) and matcap images ──
+  // Built-in maps are made on first use; the loaded HDRI / matcap image are kept
+  // in IndexedDB like the mesh. tick() applies envMode / matcap changes however
+  // they happen (slider, preset, node graph, script).
+  const envState = { status: 'off' };
+  const builtinEnv = new Map<number, EnvMaps>();
+  let loadedEnv: { name: string; maps: EnvMaps } | null = null;
+  let loadedMatcap: { name: string; data: Uint8Array; size: number } | null = null;
+  let appliedEnv = -1;
+  let appliedMatcap = -1;
+  function applyEnvironment() {
+    const mode = registry.num('envMode');
+    appliedEnv = mode;
+    if (mode === 3 && loadedEnv) {
+      engine.setEnvironment(loadedEnv.maps);
+      envState.status = loadedEnv.name;
+      return;
+    }
+    if (mode === 0) {
+      engine.setEnvironment(null);
+      envState.status = 'off';
+      return;
+    }
+    // Sky, or Studio (also the stand-in while no HDRI is loaded).
+    const kind = mode === 2 ? 2 : 1;
+    let maps = builtinEnv.get(kind);
+    if (!maps) {
+      maps = buildEnvMaps(kind === 2 ? skyEnvironment() : studioEnvironment());
+      builtinEnv.set(kind, maps);
+    }
+    engine.setEnvironment(maps);
+    envState.status = mode === 3 ? 'no HDRI loaded (showing Studio)' : kind === 2 ? 'Sky (built-in)' : 'Studio (built-in)';
+  }
+  function applyMatcap() {
+    const kind = registry.num('matcap');
+    appliedMatcap = kind;
+    if (kind === 4 && loadedMatcap) {
+      engine.setMatcap(loadedMatcap.data, loadedMatcap.size);
+      return;
+    }
+    const size = 256;
+    engine.setMatcap(builtinMatcap(kind === 4 ? 0 : kind, size), size);
+  }
+  async function useHdri(name: string, data: ArrayBuffer, select: boolean) {
+    if (select && renderBusy('Loading an HDRI')) return;
+    envState.status = `loading ${name}…`;
+    try {
+      loadedEnv = { name, maps: buildEnvMaps(parseHdr(data)) };
+      if (select) {
+        applyValues({ envMode: 3 }, false);
+        showError(null);
+        await saveStoredFile('hdri', name, data).catch((e) => console.warn('[swarmcraft] could not store HDRI', e));
+      }
+      applyEnvironment();
+    } catch (e) {
+      envState.status = 'failed to load';
+      showError(`HDRI ${name}: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+  async function useMatcapImage(name: string, data: ArrayBuffer, select: boolean) {
+    if (select && renderBusy('Loading a matcap')) return;
+    try {
+      loadedMatcap = { name, ...(await decodeMatcap(data)) };
+      if (select) {
+        applyValues({ matcap: 4, shadingModel: 2 }, false);
+        showError(null);
+        await saveStoredFile('matcap', name, data).catch((e) => console.warn('[swarmcraft] could not store matcap', e));
+      }
+      applyMatcap();
+    } catch (e) {
+      showError(`Matcap ${name}: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+  const pickFile = (accept: string, use: (name: string, data: ArrayBuffer) => Promise<void>) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (file) await use(file.name, await file.arrayBuffer());
+    };
+    input.click();
+  };
+  const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp'];
+  loadStoredFile('hdri')
+    .then((f) => f && useHdri(f.name, f.data, false))
+    .catch(() => {});
+  loadStoredFile('matcap')
+    .then((f) => f && useMatcapImage(f.name, f.data, false))
     .catch(() => {});
 
   // ── Audio input + modulation slots ──
@@ -487,6 +580,13 @@ async function boot() {
     },
     onToggleNodes: () => editor.toggle(),
     onFrameGuide: () => setFrameGuide(frameGuide.show),
+    onLoadHdri: () => pickFile('.hdr,.pic', (n, d) => useHdri(n, d, true)),
+    onLoadMatcap: () => pickFile('image/*', (n, d) => useMatcapImage(n, d, true)),
+    envState,
+    onLightRig(name) {
+      const rig = LIGHT_RIGS[name];
+      if (rig && !renderBusy('Changing the lights')) applyValues(rig, false);
+    },
     frameGuide,
     onLoadMesh: pickMesh,
     onClearMesh: clearMesh,
@@ -562,9 +662,11 @@ async function boot() {
     if (!file) return;
     const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
     if ((MESH_EXTENSIONS as readonly string[]).includes(ext)) await useMesh(file.name, await file.arrayBuffer(), true);
+    else if (ext === 'hdr' || ext === 'pic') await useHdri(file.name, await file.arrayBuffer(), true);
+    else if (IMAGE_EXTENSIONS.includes(ext)) await useMatcapImage(file.name, await file.arrayBuffer(), true);
     // Some systems report no MIME type for e.g. .flac / .opus: fall back to the extension.
     else if (file.type.startsWith('audio/') || AUDIO_EXTENSIONS.includes(ext)) await startAudio(() => audio.useFile(file));
-    else showError(`Can't use ${file.name}: drop a 3D file (${MESH_EXTENSIONS.join(', ')}) or an audio file.`);
+    else showError(`Can't use ${file.name}: drop a 3D file (${MESH_EXTENSIONS.join(', ')}), an audio file, an .hdr environment or a matcap image.`);
   });
 
   async function startAudio(start: () => Promise<void>) {
@@ -659,6 +761,8 @@ async function boot() {
 
     if (!registry.bool('paused')) meshClock += dt * registry.num('timeScale');
     poseMesh(meshClock);
+    if (registry.num('envMode') !== appliedEnv) applyEnvironment();
+    if (registry.num('matcap') !== appliedMatcap) applyMatcap();
     camera.viewScale = frameGuide.show ? layoutFrameGuide() : 1;
     camera.update(dt, registry.num('autoRotate'));
     engine.frame(camera.matrices(w / h), dt);

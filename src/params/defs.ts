@@ -1,3 +1,4 @@
+import { ENV_MODES, MATCAPS } from '../gpu/environment';
 import type { ParamDef } from './registry';
 
 /**
@@ -11,6 +12,9 @@ const FORCES = 'Forces';
 const STRUCT = 'Structure (rest shape)';
 const LOOK = 'Look';
 const LIT = 'Lit shading';
+const LIGHTS = 'Lights';
+const SHADOWS = 'Shadows & ground';
+const ENV = 'Environment (HDRI)';
 const GLOW = 'Glow';
 
 export const SPAWN_SHAPES = {
@@ -24,6 +28,10 @@ export const SPAWN_SHAPES = {
 };
 
 export const RENDER_MODES = { Lit: 0, Glow: 1 };
+
+export const GROUND_MODES = { Off: 0, 'Shadow catcher': 1, Floor: 2 };
+
+export const SHADOW_SIZES = { '1024': 1024, '2048': 2048, '4096': 4096 };
 
 /** Output resolutions for offline rendering (value = index into OUTPUT_SIZES). */
 export const OUTPUT_SIZES: [string, number, number][] = [
@@ -100,14 +108,19 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'colorC', label: 'Ramp high', folder: LOOK, kind: 'color', default: { r: 0.98, g: 0.92, b: 0.82 } },
   { key: 'background', label: 'Background', folder: LOOK, kind: 'color', default: { r: 0.17, g: 0.21, b: 0.22 } },
   { key: 'exposure', label: 'Exposure', folder: LOOK, kind: 'float', default: 1.3, min: 0, max: 10, step: 0.01 },
+  { key: 'antialias', label: 'Anti-aliasing', folder: LOOK, kind: 'enum', default: 1, options: { Off: 0, FXAA: 1, TAA: 2, 'TAA + FXAA': 3 } },
+  { key: 'taaFeedback', label: 'TAA history', folder: LOOK, kind: 'float', default: 0.88, min: 0.5, max: 0.97, step: 0.01 },
+  { key: 'fxaaSubpixel', label: 'FXAA sub-pixel', folder: LOOK, kind: 'float', default: 0.75, min: 0, max: 1, step: 0.01 },
+  { key: 'sharpen', label: 'Sharpen', folder: LOOK, kind: 'float', default: 0, min: 0, max: 1, step: 0.01 },
   { key: 'contrast', label: 'Contrast', folder: LOOK, kind: 'float', default: 1.05, min: 0.4, max: 2.5, step: 0.01 },
 
-  // ── Lit shading ──────────────────────────────────────────────────────────
+  // ── Lit shading (surface) ────────────────────────────────────────────────
   { key: 'pointSize', label: 'Point size (px@1080)', folder: LIT, kind: 'float', default: 2.2, min: 0.5, max: 12, step: 0.05 },
-  { key: 'lightAzimuth', label: 'Light azimuth', folder: LIT, kind: 'float', default: 50, min: 0, max: 360, step: 1 },
-  { key: 'lightElevation', label: 'Light elevation', folder: LIT, kind: 'float', default: 40, min: -90, max: 90, step: 1 },
-  { key: 'lightIntensity', label: 'Light intensity', folder: LIT, kind: 'float', default: 1.8, min: 0, max: 8, step: 0.01 },
-  { key: 'ambient', label: 'Ambient', folder: LIT, kind: 'float', default: 0.45, min: 0, max: 3, step: 0.01 },
+  { key: 'shadingModel', label: 'Shading model', folder: LIT, kind: 'enum', default: 0, options: { Classic: 0, PBR: 1, Matcap: 2 } },
+  { key: 'roughness', label: 'Roughness', folder: LIT, kind: 'float', default: 0.45, min: 0.03, max: 1, step: 0.01 },
+  { key: 'metallic', label: 'Metallic', folder: LIT, kind: 'float', default: 0, min: 0, max: 1, step: 0.01 },
+  { key: 'matcap', label: 'Matcap', folder: LIT, kind: 'enum', default: 0, options: MATCAPS, cpu: true },
+  { key: 'matcapTint', label: 'Matcap tint', folder: LIT, kind: 'float', default: 0.7, min: 0, max: 1, step: 0.01 },
   { key: 'wrap', label: 'Light wrap', folder: LIT, kind: 'float', default: 0.35, min: 0, max: 1, step: 0.01 },
   { key: 'specular', label: 'Specular', folder: LIT, kind: 'float', default: 0.35, min: 0, max: 4, step: 0.01 },
   { key: 'shininess', label: 'Shininess', folder: LIT, kind: 'float', default: 40, min: 2, max: 256, step: 1 },
@@ -115,6 +128,48 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'normalRadius', label: 'Normal smoothing (px)', folder: LIT, kind: 'float', default: 4, min: 1, max: 24, step: 0.5 },
   { key: 'aoRadius', label: 'AO radius', folder: LIT, kind: 'float', default: 0.08, min: 0, max: 0.5, step: 0.005 },
   { key: 'aoStrength', label: 'AO strength', folder: LIT, kind: 'float', default: 1.3, min: 0, max: 4, step: 0.01 },
+  { key: 'sss', label: 'Translucency (SSS)', folder: LIT, kind: 'float', default: 0, min: 0, max: 4, step: 0.01 },
+  { key: 'sssColor', label: 'Scatter color', folder: LIT, kind: 'color', default: { r: 1, g: 0.45, b: 0.3 } },
+  { key: 'sssDepth', label: 'Scatter distance', folder: LIT, kind: 'float', default: 0.25, min: 0.01, max: 2, step: 0.005 },
+  { key: 'sssForward', label: 'Forward scatter', folder: LIT, kind: 'float', default: 0.5, min: 0, max: 1, step: 0.01 },
+
+  // ── Lights (directions are turned into vectors on the CPU, see Engine.writeFrame) ──
+  { key: 'lightsFollowCamera', label: 'Lights follow camera', folder: LIGHTS, kind: 'bool', default: false, cpu: true },
+  { key: 'lightAzimuth', label: 'Key azimuth', folder: LIGHTS, kind: 'float', default: 50, min: 0, max: 360, step: 1 },
+  { key: 'lightElevation', label: 'Key elevation', folder: LIGHTS, kind: 'float', default: 40, min: -90, max: 90, step: 1 },
+  { key: 'lightIntensity', label: 'Key intensity', folder: LIGHTS, kind: 'float', default: 1.8, min: 0, max: 8, step: 0.01 },
+  { key: 'lightColor', label: 'Key color', folder: LIGHTS, kind: 'color', default: { r: 1, g: 1, b: 1 } },
+  { key: 'fillAzimuth', label: 'Fill azimuth', folder: LIGHTS, kind: 'float', default: 160, min: 0, max: 360, step: 1 },
+  { key: 'fillElevation', label: 'Fill elevation', folder: LIGHTS, kind: 'float', default: 10, min: -90, max: 90, step: 1 },
+  { key: 'fillIntensity', label: 'Fill intensity', folder: LIGHTS, kind: 'float', default: 0, min: 0, max: 8, step: 0.01 },
+  { key: 'fillColor', label: 'Fill color', folder: LIGHTS, kind: 'color', default: { r: 0.8, g: 0.88, b: 1 } },
+  { key: 'backAzimuth', label: 'Back azimuth', folder: LIGHTS, kind: 'float', default: 250, min: 0, max: 360, step: 1 },
+  { key: 'backElevation', label: 'Back elevation', folder: LIGHTS, kind: 'float', default: 35, min: -90, max: 90, step: 1 },
+  { key: 'backIntensity', label: 'Back intensity', folder: LIGHTS, kind: 'float', default: 0, min: 0, max: 8, step: 0.01 },
+  { key: 'backColor', label: 'Back color', folder: LIGHTS, kind: 'color', default: { r: 1, g: 1, b: 1 } },
+  { key: 'ambient', label: 'Ambient', folder: LIGHTS, kind: 'float', default: 0.45, min: 0, max: 3, step: 0.01 },
+  { key: 'ambientSky', label: 'Ambient from above', folder: LIGHTS, kind: 'color', default: { r: 1, g: 1, b: 1 } },
+  { key: 'ambientGround', label: 'Ambient from below', folder: LIGHTS, kind: 'color', default: { r: 1, g: 1, b: 1 } },
+
+  // ── Environment (image-based lighting; maps are built in gpu/environment.ts) ──
+  { key: 'envMode', label: 'Environment', folder: ENV, kind: 'enum', default: 0, options: ENV_MODES, cpu: true },
+  { key: 'envIntensity', label: 'Intensity', folder: ENV, kind: 'float', default: 1, min: 0, max: 6, step: 0.01 },
+  { key: 'envRotation', label: 'Rotation', folder: ENV, kind: 'float', default: 0, min: 0, max: 360, step: 1 },
+  { key: 'envBackground', label: 'Show as background', folder: ENV, kind: 'bool', default: false },
+  { key: 'envBlur', label: 'Background blur', folder: ENV, kind: 'float', default: 0.25, min: 0, max: 1, step: 0.01 },
+
+  // ── Shadows & ground ─────────────────────────────────────────────────────
+  { key: 'shadows', label: 'Key light shadows', folder: SHADOWS, kind: 'bool', default: true },
+  { key: 'shadowStrength', label: 'Shadow strength', folder: SHADOWS, kind: 'float', default: 0.85, min: 0, max: 1, step: 0.01 },
+  { key: 'shadowSoftness', label: 'Softness (light size °)', folder: SHADOWS, kind: 'float', default: 3, min: 0, max: 20, step: 0.1 },
+  { key: 'shadowBias', label: 'Shadow bias', folder: SHADOWS, kind: 'float', default: 1.5, min: 0, max: 8, step: 0.05 },
+  { key: 'shadowArea', label: 'Shadow area (radius)', folder: SHADOWS, kind: 'float', default: 2.2, min: 0.5, max: 12, step: 0.05, cpu: true },
+  { key: 'shadowRes', label: 'Shadow map size', folder: SHADOWS, kind: 'enum', default: 2048, options: SHADOW_SIZES, cpu: true },
+  { key: 'groundMode', label: 'Ground', folder: SHADOWS, kind: 'enum', default: 0, options: GROUND_MODES },
+  { key: 'groundHeight', label: 'Ground height', folder: SHADOWS, kind: 'float', default: -1.1, min: -6, max: 3, step: 0.01 },
+  { key: 'groundColor', label: 'Floor color', folder: SHADOWS, kind: 'color', default: { r: 0.55, g: 0.55, b: 0.55 } },
+  { key: 'groundShadow', label: 'Ground shadow darkness', folder: SHADOWS, kind: 'float', default: 0.75, min: 0, max: 1, step: 0.01 },
+  { key: 'groundFade', label: 'Ground fade distance', folder: SHADOWS, kind: 'float', default: 6, min: 0.5, max: 40, step: 0.1 },
 
   // ── Glow ─────────────────────────────────────────────────────────────────
   { key: 'glowGain', label: 'Gain per particle', folder: GLOW, kind: 'float', default: 0.15, min: 0, max: 4, step: 0.005 },
@@ -157,6 +212,7 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'outImages', label: 'Write image frames', folder: RENDER, kind: 'bool', default: true, cpu: true },
   { key: 'outImageFormat', label: 'Image format', folder: RENDER, kind: 'enum', default: 0, cpu: true, options: { 'PNG (8-bit, tonemapped)': 0, 'EXR (16-bit linear)': 1, 'PNG + EXR': 2 } },
   { key: 'outMotionBlur', label: 'Motion blur samples', folder: RENDER, kind: 'int', default: 1, min: 1, max: 64, step: 1, cpu: true },
+  { key: 'outAA', label: 'Anti-aliasing samples', folder: RENDER, kind: 'int', default: 1, min: 1, max: 16, step: 1, cpu: true },
   { key: 'outShutter', label: 'Shutter (frame fraction)', folder: RENDER, kind: 'float', default: 0.5, min: 0.05, max: 1, step: 0.05, cpu: true },
   { key: 'outAudioSync', label: 'Sync to audio file', folder: RENDER, kind: 'bool', default: false, cpu: true },
   { key: 'outAudioStart', label: 'Audio start (s)', folder: RENDER, kind: 'float', default: 0, min: 0, max: 3600, step: 0.01, cpu: true },
@@ -168,4 +224,4 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'cacheAgeLayer', label: 'Cache: age + layer', folder: RENDER, kind: 'bool', default: false, cpu: true },
 ];
 
-export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };
+export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, LIGHTS, ENV, SHADOWS, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };

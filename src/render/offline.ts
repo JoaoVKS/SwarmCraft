@@ -65,6 +65,7 @@ export function renderSettings(reg: ParamRegistry) {
     png: reg.num('outImageFormat') !== 1,
     exr: reg.num('outImageFormat') !== 0,
     motionBlur: Math.max(1, Math.round(reg.num('outMotionBlur'))),
+    antialias: Math.max(1, Math.round(reg.num('outAA'))),
     shutter: Math.min(1, Math.max(0.05, reg.num('outShutter'))),
     cache: reg.bool('cacheExport'),
     cacheFormat: reg.num('cacheFormat') as CacheOptions['format'],
@@ -76,6 +77,18 @@ export function renderSettings(reg: ParamRegistry) {
 }
 
 const pad = (n: number) => String(n).padStart(5, '0');
+
+/** Radical inverse of `i` in `base` (low-discrepancy sample positions in [0, 1)). */
+function halton(i: number, base: number): number {
+  let f = 1;
+  let r = 0;
+  while (i > 0) {
+    f /= base;
+    r += f * (i % base);
+    i = Math.floor(i / base);
+  }
+  return r;
+}
 
 export async function renderSequence(
   engine: Engine,
@@ -164,10 +177,13 @@ export async function renderSequence(
   let f = 0;
   for (; f < s.frames; f++) {
     if (job.control.cancelled) break;
-    const camAt = (t: number) => {
+    const camAt = (t: number, aa = -1) => {
       stepTime = t;
       camera.yaw = yaw0 + autoRotate * t;
-      return camera.matrices(aspect);
+      if (aa < 0 || s.antialias <= 1) return camera.matrices(aspect);
+      // Sub-pixel offsets from the Halton (2, 3) sequence, centred on the pixel.
+      const n = f * samples * s.antialias + aa + 1;
+      return camera.matrices(aspect, { x: halton(n, 2) - 0.5, y: halton(n, 3) - 0.5, width: s.width, height: s.height });
     };
 
     let pixelsP: Promise<Uint8Array> | null = null;
@@ -178,16 +194,24 @@ export async function renderSequence(
       if (openDt > 0) {
         step(camAt(f * dt - (dt - openDt)), openDt, { substeps: openSubsteps, offline: true, simOnly: true });
       }
+      // Each motion-blur sample advances the simulation once; the extra
+      // anti-aliasing samples re-render that same state with the camera
+      // shifted by a fraction of a pixel (no simulation time passes).
+      const total = samples * s.antialias;
       for (let k = 0; k < samples; k++) {
-        const last = k === samples - 1;
-        const r = step(camAt(f * dt - (samples - 1 - k) * sampleDt), sampleDt, {
-          substeps: sampleSubsteps,
-          offline: true,
-          accumulate: { weight: 1 / samples, reset: k === 0 },
-          present: last && s.png ? 'accum' : 'none',
-          capture: last && s.png,
-        });
-        if (last) pixelsP = r;
+        const t = f * dt - (samples - 1 - k) * sampleDt;
+        for (let a = 0; a < s.antialias; a++) {
+          const index = k * s.antialias + a;
+          const last = index === total - 1;
+          const r = step(camAt(t, index), a === 0 ? sampleDt : 0, {
+            substeps: sampleSubsteps,
+            offline: true,
+            accumulate: { weight: 1 / total, reset: index === 0 },
+            present: last && s.png ? 'accum' : 'none',
+            capture: last && s.png,
+          });
+          if (last) pixelsP = r;
+        }
       }
       if (s.exr) halfP = engine.readHalf();
     }

@@ -549,21 +549,22 @@ function db(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveMeshFile(name: string, data: ArrayBuffer): Promise<void> {
+/** Keeps a file under `key` (mesh, hdri, matcap) so a reload restores it. */
+export async function saveStoredFile(key: string, name: string, data: ArrayBuffer): Promise<void> {
   const d = await db();
   await new Promise<void>((resolve, reject) => {
     const tx = d.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put({ name, data }, 'mesh');
+    tx.objectStore(STORE).put({ name, data }, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
   d.close();
 }
 
-export async function loadMeshFile(): Promise<{ name: string; data: ArrayBuffer } | null> {
+export async function loadStoredFile(key: string): Promise<{ name: string; data: ArrayBuffer } | null> {
   const d = await db();
   const r = await new Promise<{ name: string; data: ArrayBuffer } | undefined>((resolve, reject) => {
-    const req = d.transaction(STORE, 'readonly').objectStore(STORE).get('mesh');
+    const req = d.transaction(STORE, 'readonly').objectStore(STORE).get(key);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -571,13 +572,17 @@ export async function loadMeshFile(): Promise<{ name: string; data: ArrayBuffer 
   return r ?? null;
 }
 
-export async function clearMeshFile(): Promise<void> {
+export async function clearStoredFile(key: string): Promise<void> {
   const d = await db();
   await new Promise<void>((resolve) => {
     const tx = d.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).delete('mesh');
+    tx.objectStore(STORE).delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
   });
   d.close();
 }
+
+export const saveMeshFile = (name: string, data: ArrayBuffer) => saveStoredFile('mesh', name, data);
+export const loadMeshFile = () => loadStoredFile('mesh');
+export const clearMeshFile = () => clearStoredFile('mesh');

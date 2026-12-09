@@ -112,7 +112,11 @@ export class OrbitCamera {
     this.yaw += autoRotate * dt;
   }
 
-  matrices(aspect: number): CameraMatrices {
+  /**
+   * `jitter` shifts the image by a fraction of a pixel (x right, y down) at the
+   * given output size: offline anti-aliasing averages several shifted samples.
+   */
+  matrices(aspect: number, jitter?: { x: number; y: number; width: number; height: number }): CameraMatrices {
     const cp = Math.cos(this.pitch);
     const eye: Vec3 = [
       this.target[0] + this.distance * cp * Math.sin(this.yaw),
@@ -122,6 +126,11 @@ export class OrbitCamera {
     const view = lookAt(eye, this.target, [0, 1, 0]);
     const fov = this.viewScale === 1 ? this.fovY : 2 * Math.atan(Math.tan(this.fovY / 2) * this.viewScale);
     const proj = perspective(fov, aspect, 0.02, 200);
+    if (jitter) {
+      // Clip-space translation (w = -z_view): NDC += (2x / width, -2y / height).
+      proj[8] = (-2 * jitter.x) / jitter.width;
+      proj[9] = (2 * jitter.y) / jitter.height;
+    }
     return { view, viewProj: multiply(proj, view), eye, projScale: [proj[0], proj[5]], distance: this.distance };
   }
 }

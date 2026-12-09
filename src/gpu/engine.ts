@@ -1,4 +1,6 @@
 import type { CameraMatrices } from '../camera';
+import { lookAt, multiply, type Vec3 } from '../math';
+import type { EnvMaps } from './environment';
 import type { ParamRegistry } from '../params/registry';
 import type { ShaderSources } from '../shaders/index';
 import type { GpuContext } from './device';
@@ -7,7 +9,8 @@ import type { GpuContext } from './device';
  * Owns every GPU resource and records one frame:
  *
  *   sim pass      init (on respawn) + N × simulate + trail record   [timestamps 0,1]
- *   Lit mode:     particle discs -> G-buffer (render)                [2,3]
+ *   Lit mode:     particle discs -> key light shadow map (render, optional)
+ *                 particle discs (+ ground quad) -> G-buffer (render) [2,3]
  *                 screen-space shading -> hdrA (compute)             [4,5]
  *   Glow mode:    splat into u32 accumulation (compute)              [2,3]
  *                 resolve accumulation -> hdrA (compute)             [4,5]
@@ -15,7 +18,9 @@ import type { GpuContext } from './device';
  *   trails        ribbons, additive into hdrA (render)
  *   Lit + DoF     gather blur hdrA -> hdrB (compute)
  *   bloom         downsample / upsample chain from the current HDR (compute)
- *   present       bloom + tonemap -> canvas (render)                 [6,7]
+ *   present       bloom + tonemap -> LDR texture (render)            [6,7]
+ *   taa           (TAA, live only) blend with reprojected history -> history (render)
+ *   fxaa          FXAA / sharpen (or a plain copy) -> canvas (render)
  *
  * Offline renders can instead composite each sub-frame sample (linear,
  * exposure applied) into a float accumulation buffer, present from that
@@ -23,9 +28,12 @@ import type { GpuContext } from './device';
  */
 
 const WORKGROUP = 256;
-const FRAME_BYTES = 192;
+const FRAME_BYTES = 400;
+const ENV_BYTES = 160;
 const BLOOM_MAX_LEVELS = 6;
 const TS_COUNT = 8;
+/** Tonemapped image before anti-aliasing. */
+const LDR_FORMAT: GPUTextureFormat = 'rgba8unorm';
 
 export interface FrameOptions {
   /** Overrides the live "Substeps" parameter. */
@@ -69,6 +77,18 @@ const CACHE_FLAG_VELOCITY = 2;
 const CACHE_FLAG_AGE_LAYER = 4;
 const CACHE_HEADER_BYTES = 64;
 
+/** Radical inverse of `i` in `base` (TAA jitter positions in [0, 1)). */
+function halton(i: number, base: number): number {
+  let f = 1;
+  let r = 0;
+  while (i > 0) {
+    f /= base;
+    r += f * (i % base);
+    i = Math.floor(i / base);
+  }
+  return r;
+}
+
 interface Pipelines {
   bounds: GPUComputePipeline;
   packPos: GPUComputePipeline;
@@ -82,6 +102,10 @@ interface Pipelines {
   deformSnap: GPUComputePipeline;
   simulate: GPUComputePipeline;
   lit: GPURenderPipeline;
+  /** Particle discs into the key light's depth map. */
+  shadow: GPURenderPipeline;
+  /** Ground quad into the G-buffer. */
+  ground: GPURenderPipeline;
   shade: GPUComputePipeline;
   splat: GPUComputePipeline;
   resolve: GPUComputePipeline;
@@ -96,6 +120,8 @@ interface Pipelines {
   composite: GPUComputePipeline;
   packHalf: GPUComputePipeline;
   presentAccum: GPURenderPipeline;
+  fxaa: GPURenderPipeline;
+  taa: GPURenderPipeline;
 }
 
 interface AccumGroups {
@@ -116,6 +142,11 @@ interface BindGroups {
   dof: GPUBindGroup;
   /** Index 0 reads hdrA, index 1 reads hdrB. */
   present: [GPUBindGroup, GPUBindGroup];
+  fxaa: GPUBindGroup;
+  /** FXAA reading TAA history i. */
+  fxaaHist: [GPUBindGroup, GPUBindGroup];
+  /** TAA writing history i (reads the other one). */
+  taa: [GPUBindGroup, GPUBindGroup];
   bloomFirst: [GPUBindGroup, GPUBindGroup];
   bloomDown: GPUBindGroup[]; // level i (>= 1)
   bloomUp: GPUBindGroup[]; // level i (< levels-1)
@@ -145,10 +176,14 @@ export class Engine {
 
   private readonly bgl: Record<
     | 'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom'
-    | 'composite' | 'pack' | 'presentAccum' | 'mesh' | 'anim',
+    | 'composite' | 'pack' | 'presentAccum' | 'mesh' | 'anim' | 'fxaa' | 'taa',
     GPUBindGroupLayout
   >;
   private readonly linearSampler: GPUSampler;
+  private readonly shadowSampler: GPUSampler;
+  /** Key light shadow map (depth32float, square), reallocated when "Shadow map size" changes. */
+  private shadowTex?: GPUTexture;
+  private shadowView?: GPUTextureView;
   private hdrB?: GPUTexture;
   private bloomDown: GPUTexture[] = [];
   private bloomUp: GPUTexture[] = [];
@@ -176,10 +211,29 @@ export class Engine {
   private viewDepth?: GPUTexture;
   private depth?: GPUTexture;
   private hdr?: GPUTexture;
+  private ldr?: GPUTexture;
+  /** TAA history ping-pong (LDR), and which one holds the latest result. */
+  private taaHist: GPUTexture[] = [];
+  private taaIndex = 0;
+  private taaValid = false;
+  /** Last frame's un-jittered view-projection (TAA reprojection). */
+  private prevViewProj = new Float32Array(16);
+  /** This frame's TAA jitter in pixels (0 when TAA is off). */
+  private taaJitter: [number, number] = [0, 0];
+  /** Environment map (mip chain), its SH / info uniform, and the matcap image. */
+  private envTex: GPUTexture;
+  private readonly envBuf: GPUBuffer;
+  private readonly envSampler: GPUSampler;
+  private matcapTex: GPUTexture;
   private accum?: GPUBuffer;
   /** Attachment views, made once per resize instead of every frame. */
-  private views: { hdr: GPUTextureView; albedo: GPUTextureView; viewDepth: GPUTextureView; depth: GPUTextureView } | null =
-    null;
+  private views: {
+    hdr: GPUTextureView;
+    albedo: GPUTextureView;
+    viewDepth: GPUTextureView;
+    depth: GPUTextureView;
+    ldr: GPUTextureView;
+  } | null = null;
   private needInit = true;
 
   private readonly querySet?: GPUQuerySet;
@@ -278,6 +332,12 @@ export class Engine {
           { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float' } },
           { binding: 1, visibility: C, texture: { sampleType: 'unfilterable-float' } },
           hdrStore(2),
+          { binding: 3, visibility: C, texture: { sampleType: 'depth' } },
+          { binding: 4, visibility: C, sampler: { type: 'comparison' } },
+          { binding: 5, visibility: C, texture: { sampleType: 'float' } },
+          { binding: 6, visibility: C, sampler: { type: 'filtering' } },
+          uniform(7, C),
+          { binding: 8, visibility: C, texture: { sampleType: 'float' } },
         ],
       }),
       present: d.createBindGroupLayout({
@@ -325,6 +385,22 @@ export class Engine {
         label: 'pack',
         entries: [storage(3, C, 'storage'), uniform(4, C), storage(5, C, 'storage')],
       }),
+      taa: d.createBindGroupLayout({
+        label: 'taa',
+        entries: [
+          { binding: 0, visibility: Fr, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: Fr, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: Fr, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 3, visibility: Fr, sampler: { type: 'filtering' } },
+        ],
+      }),
+      fxaa: d.createBindGroupLayout({
+        label: 'fxaa',
+        entries: [
+          { binding: 0, visibility: Fr, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: Fr, sampler: { type: 'filtering' } },
+        ],
+      }),
       presentAccum: d.createBindGroupLayout({
         label: 'presentAccum',
         entries: [storage(3, Fr, 'read-only-storage')],
@@ -335,6 +411,25 @@ export class Engine {
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+
+    this.shadowSampler = d.createSampler({
+      compare: 'less',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
+    this.envSampler = d.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'repeat',
+      addressModeV: 'clamp-to-edge',
+    });
+    this.envBuf = d.createBuffer({ label: 'env', size: ENV_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.envTex = d.createTexture({ label: 'env', size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.matcapTex = d.createTexture({ label: 'matcap', size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 
     this.linearSampler = d.createSampler({
       magFilter: 'linear',
@@ -423,7 +518,7 @@ export class Engine {
       const deformEntry = (entryPoint: string) =>
         d.createComputePipelineAsync({ label: `deform.${entryPoint}`, layout: deformLayout, compute: { module: deformModule, entryPoint } });
       const [bind, deform, deformSnap] = await Promise.all([deformEntry('bind'), deformEntry('deform'), deformEntry('deformSnap')]);
-      const [init, simulate, shade, splat, resolve, lit, present] = await Promise.all([
+      const [init, simulate, shade, splat, resolve, lit, present, shadow, ground] = await Promise.all([
         compute('init', src.init, layout(b.sim, b.mesh)),
         compute('simulate', src.simulate, layout(b.sim)),
         compute('shade', src.shade, layout(b.draw, b.shade)),
@@ -445,8 +540,28 @@ export class Engine {
           label: 'present',
           layout: layout(b.draw, b.present),
           vertex: { module: presentModule, entryPoint: 'vs' },
-          fragment: { module: presentModule, entryPoint: 'fs', targets: [{ format: this.format }] },
+          fragment: { module: presentModule, entryPoint: 'fs', targets: [{ format: LDR_FORMAT }] },
           primitive: { topology: 'triangle-list' },
+        }),
+        d.createRenderPipelineAsync({
+          label: 'shadow',
+          layout: layout(b.draw),
+          vertex: { module: litModule, entryPoint: 'vsShadow' },
+          fragment: { module: litModule, entryPoint: 'fsShadow', targets: [] },
+          primitive: { topology: 'triangle-list' },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        d.createRenderPipelineAsync({
+          label: 'ground',
+          layout: layout(b.draw),
+          vertex: { module: litModule, entryPoint: 'vsGround' },
+          fragment: {
+            module: litModule,
+            entryPoint: 'fsGround',
+            targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+          },
+          primitive: { topology: 'triangle-list' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
         }),
       ]);
       const additive: GPUBlendState = {
@@ -500,15 +615,31 @@ export class Engine {
           label: 'presentAccum',
           layout: layout(b.draw, b.presentAccum),
           vertex: { module: presentModule, entryPoint: 'vs' },
-          fragment: { module: presentModule, entryPoint: 'fsAccum', targets: [{ format: this.format }] },
+          fragment: { module: presentModule, entryPoint: 'fsAccum', targets: [{ format: LDR_FORMAT }] },
           primitive: { topology: 'triangle-list' },
         }),
       ]);
+      const taaModule = await moduleFor('taa', src.taa);
+      const taa = await d.createRenderPipelineAsync({
+        label: 'taa',
+        layout: layout(b.draw, b.taa),
+        vertex: { module: taaModule, entryPoint: 'vs' },
+        fragment: { module: taaModule, entryPoint: 'fs', targets: [{ format: LDR_FORMAT }] },
+        primitive: { topology: 'triangle-list' },
+      });
+      const fxaaModule = await moduleFor('fxaa', src.fxaa);
+      const fxaa = await d.createRenderPipelineAsync({
+        label: 'fxaa',
+        layout: layout(b.draw, b.fxaa),
+        vertex: { module: fxaaModule, entryPoint: 'vs' },
+        fragment: { module: fxaaModule, entryPoint: 'fs', targets: [{ format: this.format }] },
+        primitive: { topology: 'triangle-list' },
+      });
 
       if (errors.length) return errors.join('\n');
       this.pipes = {
-        init, bind, deform, deformSnap, simulate, shade, splat, resolve, lit, present, bounds, packPos, packColor, packVel, packAge,
-        bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum,
+        init, bind, deform, deformSnap, simulate, shade, splat, resolve, lit, shadow, ground, present, bounds, packPos, packColor, packVel, packAge,
+        bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum, fxaa, taa,
       };
       return null;
     } catch (e) {
@@ -676,7 +807,7 @@ export class Engine {
     w = Math.max(1, Math.floor(w));
     h = Math.max(1, Math.floor(h));
     if (w === this.width && h === this.height) return;
-    for (const t of [this.albedo, this.viewDepth, this.depth, this.hdr, this.hdrB, ...this.bloomDown, ...this.bloomUp]) {
+    for (const t of [this.albedo, this.viewDepth, this.depth, this.hdr, this.hdrB, this.ldr, ...this.taaHist, ...this.bloomDown, ...this.bloomUp]) {
       t?.destroy();
     }
     this.accum?.destroy();
@@ -691,11 +822,15 @@ export class Engine {
     this.depth = d.createTexture({ label: 'depth', size, format: 'depth24plus', usage: RA });
     this.hdr = d.createTexture({ label: 'hdrA', size, format: 'rgba16float', usage: SB | TB | RA });
     this.hdrB = d.createTexture({ label: 'hdrB', size, format: 'rgba16float', usage: SB | TB | RA });
+    this.ldr = d.createTexture({ label: 'ldr', size, format: LDR_FORMAT, usage: RA | TB });
+    this.taaHist = [0, 1].map((i) => d.createTexture({ label: `taaHistory${i}`, size, format: LDR_FORMAT, usage: RA | TB }));
+    this.taaValid = false;
     this.views = {
       hdr: this.hdr.createView(),
       albedo: this.albedo.createView(),
       viewDepth: this.viewDepth.createView(),
       depth: this.depth.createView(),
+      ldr: this.ldr.createView(),
     };
 
     // Bloom mip chain: level i is (w, h) / 2^(i+1).
@@ -740,7 +875,17 @@ export class Engine {
       resolve: d.createBindGroup({ layout: this.bgl.resolve, entries: [buf(0, this.accum!), tex(1, this.hdr!)] }),
       shade: d.createBindGroup({
         layout: this.bgl.shade,
-        entries: [tex(0, this.albedo!), tex(1, this.viewDepth!), tex(2, this.hdr!)],
+        entries: [
+          tex(0, this.albedo!),
+          tex(1, this.viewDepth!),
+          tex(2, this.hdr!),
+          { binding: 3, resource: this.ensureShadowMap() },
+          { binding: 4, resource: this.shadowSampler },
+          { binding: 5, resource: this.envTex.createView() },
+          { binding: 6, resource: this.envSampler },
+          buf(7, this.envBuf),
+          { binding: 8, resource: this.matcapTex.createView() },
+        ],
       }),
       trailRW: d.createBindGroup({ layout: this.bgl.trailRW, entries: [buf(0, trails)] }),
       trailRO: d.createBindGroup({ layout: this.bgl.trailRO, entries: [buf(0, trails)] }),
@@ -750,6 +895,16 @@ export class Engine {
       }),
       present: [0, 1].map((i) =>
         d.createBindGroup({ layout: this.bgl.present, entries: [tex(0, hdrs[i]), tex(1, bloomOut), samp(2)] }),
+      ) as [GPUBindGroup, GPUBindGroup],
+      fxaa: d.createBindGroup({ layout: this.bgl.fxaa, entries: [tex(0, this.ldr!), samp(1)] }),
+      fxaaHist: [0, 1].map((i) =>
+        d.createBindGroup({ layout: this.bgl.fxaa, entries: [tex(0, this.taaHist[i]), samp(1)] }),
+      ) as [GPUBindGroup, GPUBindGroup],
+      taa: [0, 1].map((i) =>
+        d.createBindGroup({
+          layout: this.bgl.taa,
+          entries: [tex(0, this.ldr!), tex(1, this.taaHist[1 - i]), tex(2, this.viewDepth!), samp(3)],
+        }),
       ) as [GPUBindGroup, GPUBindGroup],
       bloomFirst: [0, 1].map((i) => bloomGroup(hdrs[i], hdrs[i], down[0])) as [GPUBindGroup, GPUBindGroup],
       bloomDown: down.map((t, i) => (i === 0 ? null! : bloomGroup(down[i - 1], down[i - 1], t))),
@@ -773,6 +928,80 @@ export class Engine {
     this.trailHead = 0;
     this.trailFill = true;
     this.groups = null;
+  }
+
+  /** Uploads an environment (or turns image-based lighting off with null). */
+  setEnvironment(maps: EnvMaps | null): void {
+    const d = this.device;
+    const info = new Float32Array(ENV_BYTES / 4);
+    if (maps) {
+      const base = maps.levels[0];
+      const tex = d.createTexture({
+        label: 'env',
+        size: [base.width, base.height],
+        mipLevelCount: maps.levels.length,
+        format: 'rgba16float',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      maps.levels.forEach((l, mip) => {
+        d.queue.writeTexture({ texture: tex, mipLevel: mip }, l.data, { bytesPerRow: l.width * 8 }, [l.width, l.height]);
+      });
+      this.envTex.destroy();
+      this.envTex = tex;
+      for (let k = 0; k < 9; k++) info.set(maps.sh.subarray(k * 3, k * 3 + 3), k * 4);
+      info[36] = 1;
+      info[37] = maps.levels.length;
+    }
+    d.queue.writeBuffer(this.envBuf, 0, info);
+    this.groups = null;
+  }
+
+  /** Uploads a square RGBA8 (sRGB-encoded) matcap image. */
+  setMatcap(data: Uint8Array, size: number): void {
+    const tex = this.device.createTexture({
+      label: 'matcap',
+      size: [size, size],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: size * 4 }, [size, size]);
+    this.matcapTex.destroy();
+    this.matcapTex = tex;
+    this.groups = null;
+  }
+
+  /** (Re)allocates the key light shadow map for the "Shadow map size" setting. */
+  private ensureShadowMap(): GPUTextureView {
+    const res = Math.max(256, Math.round(this.registry.num('shadowRes')) || 2048);
+    if (this.shadowTex?.width !== res || !this.shadowView) {
+      this.shadowTex?.destroy();
+      this.shadowTex = this.device.createTexture({
+        label: 'shadowMap',
+        size: { width: res, height: res },
+        format: 'depth32float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.shadowView = this.shadowTex.createView();
+      this.groups = null;
+    }
+    return this.shadowView;
+  }
+
+  /**
+   * World-space direction toward a light from its azimuth / elevation (degrees).
+   * With "Lights follow camera" the angles are read in the camera's frame
+   * (x = right, y = up, z = toward the viewer) instead of the world's.
+   */
+  private lightDir(az: number, el: number, cam: CameraMatrices): Vec3 {
+    const a = (az * Math.PI) / 180;
+    const e = (el * Math.PI) / 180;
+    const x = Math.cos(e) * Math.cos(a);
+    const y = Math.sin(e);
+    const z = Math.cos(e) * Math.sin(a);
+    if (!this.registry.bool('lightsFollowCamera')) return [x, y, z];
+    const v = cam.view;
+    // Rows of the view rotation: camera right, up and back in world space.
+    return [x * v[0] + y * v[1] + z * v[2], x * v[4] + y * v[5] + z * v[6], x * v[8] + y * v[9] + z * v[10]];
   }
 
   private focusDistance(cam: CameraMatrices): number {
@@ -800,6 +1029,32 @@ export class Engine {
     u[45] = this.trailHead;
     u[46] = this.trailFill ? 1 : 0;
     u[47] = 0;
+
+    // Lights, and the key light's orthographic shadow projection around the orbit target.
+    const reg = this.registry;
+    const key = this.lightDir(reg.num('lightAzimuth'), reg.num('lightElevation'), cam);
+    const fill = this.lightDir(reg.num('fillAzimuth'), reg.num('fillElevation'), cam);
+    const back = this.lightDir(reg.num('backAzimuth'), reg.num('backElevation'), cam);
+    const area = Math.max(0.05, reg.num('shadowArea'));
+    const res = this.shadowTex?.width ?? 2048;
+    const v = cam.view;
+    const backV: Vec3 = [v[2], v[6], v[10]];
+    const center: Vec3 = [0, 1, 2].map((k) => cam.eye[k] - backV[k] * cam.distance) as Vec3;
+    const depthRange = area * 6;
+    const lightEye: Vec3 = [0, 1, 2].map((k) => center[k] + key[k] * area * 3) as Vec3;
+    const up: Vec3 = Math.abs(key[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+    const ortho = new Float32Array(16);
+    ortho[0] = 1 / area;
+    ortho[5] = 1 / area;
+    ortho[10] = -1 / depthRange; // view z in [-range, 0] -> depth [1, 0]
+    ortho[15] = 1;
+    f.set(multiply(ortho, lookAt(lightEye, center, up)), 48);
+    f.set([...key, (2 * area) / res], 64);
+    f.set([...fill, 0], 68);
+    f.set([...back, 0], 72);
+    f.set([depthRange, res, area, 0], 76);
+    f.set(this.prevViewProj, 80);
+    f.set([this.taaJitter[0], this.taaJitter[1], this.taaValid ? 0 : 1, reg.num('renderMode') === 0 ? 1 : 0], 96);
     this.device.queue.writeBuffer(this.frameBuf, 0, this.frameData);
   }
 
@@ -1035,6 +1290,7 @@ export class Engine {
     const pipes = this.pipes;
     const views = this.views;
     this.ensureTrails();
+    this.ensureShadowMap();
     const groups = (this.groups ??= this.buildGroups());
     const reg = this.registry;
     const d = this.device;
@@ -1052,7 +1308,32 @@ export class Engine {
 
     reg.pack(this.paramsData);
     d.queue.writeBuffer(this.paramsBuf, 0, this.paramsData);
+
+    // TAA (live view): shift the projection by a sub-pixel offset that cycles
+    // through 8 Halton (2, 3) positions; the history pass blends them.
+    const aaMode = reg.num('antialias');
+    const taaOn = !opts.offline && !opts.simOnly && (opts.present ?? 'live') === 'live' && (aaMode === 2 || aaMode === 3);
+    const unjittered = cam.viewProj;
+    if (taaOn) {
+      const n = (this.frameIndex % 8) + 1;
+      const jx = halton(n, 2) - 0.5;
+      const jy = halton(n, 3) - 0.5;
+      this.taaJitter = [jx, jy];
+      const vp = new Float32Array(cam.viewProj);
+      const ox = (2 * jx) / this.width;
+      const oy = (-2 * jy) / this.height;
+      // clip.xy += offset * clip.w  (row 3 of the matrix gives w)
+      for (let c = 0; c < 4; c++) {
+        vp[c * 4] += ox * vp[c * 4 + 3];
+        vp[c * 4 + 1] += oy * vp[c * 4 + 3];
+      }
+      cam = { ...cam, viewProj: vp };
+    } else {
+      this.taaJitter = [0, 0];
+      this.taaValid = false;
+    }
     this.writeFrame(cam, stepDt);
+    this.prevViewProj.set(unjittered);
 
     const enc = d.createCommandEncoder();
 
@@ -1130,6 +1411,22 @@ export class Engine {
       pass.end();
     } else if (lit) {
       // ── Lit ──
+      if (reg.bool('shadows')) {
+        const shadow = enc.beginRenderPass({
+          label: 'shadow',
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: this.shadowView!,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+            depthClearValue: 1,
+          },
+        });
+        shadow.setPipeline(pipes.shadow);
+        shadow.setBindGroup(0, groups.draw);
+        shadow.draw(6, this.count);
+        shadow.end();
+      }
       const pass = enc.beginRenderPass({
         label: 'lit-gbuffer',
         colorAttachments: [
@@ -1147,6 +1444,11 @@ export class Engine {
       pass.setPipeline(pipes.lit);
       pass.setBindGroup(0, groups.draw);
       pass.draw(6, this.count);
+      // Ground plane (not seen from below: it would hide everything above it).
+      if (reg.num('groundMode') > 0 && cam.eye[1] > reg.num('groundHeight')) {
+        pass.setPipeline(pipes.ground);
+        pass.draw(6);
+      }
       pass.end();
 
       const shade = enc.beginComputePass({ label: 'shade', timestampWrites: this.tsWrites(4) });
@@ -1237,9 +1539,7 @@ export class Engine {
     {
       const pass = enc.beginRenderPass({
         label: 'present',
-        colorAttachments: [
-          { view: canvasTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
-        ],
+        colorAttachments: [{ view: views.ldr, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
         timestampWrites: this.tsWrites(6),
       });
       pass.setBindGroup(0, groups.draw);
@@ -1250,6 +1550,35 @@ export class Engine {
         pass.setPipeline(pipes.present);
         pass.setBindGroup(1, groups.present[current]);
       }
+      pass.draw(3);
+      pass.end();
+    }
+    let finalGroup = groups.fxaa;
+    if (taaOn) {
+      const i = 1 - this.taaIndex;
+      const pass = enc.beginRenderPass({
+        label: 'taa',
+        colorAttachments: [{ view: this.taaHist[i].createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+      });
+      pass.setPipeline(pipes.taa);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, groups.taa[i]);
+      pass.draw(3);
+      pass.end();
+      this.taaIndex = i;
+      this.taaValid = true;
+      finalGroup = groups.fxaaHist[i];
+    }
+    {
+      const pass = enc.beginRenderPass({
+        label: 'fxaa',
+        colorAttachments: [
+          { view: canvasTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+      });
+      pass.setPipeline(pipes.fxaa);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, finalGroup);
       pass.draw(3);
       pass.end();
     }

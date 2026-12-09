@@ -2,6 +2,7 @@ import { Pane } from 'tweakpane';
 import { AUDIO_SIGNALS, type AudioFeatures } from '../audio/analyzer';
 import type { ModSlot } from '../audio/modulation';
 import { FOLDERS } from '../params/defs';
+import { LIGHT_RIGS } from '../params/lightRigs';
 import { PARAM_HINTS } from '../params/hints';
 import type { ParamDef, ParamRegistry } from '../params/registry';
 
@@ -18,6 +19,14 @@ export interface PanelHooks {
   /** Sets "Audio start" to the current playback position of the audio file. */
   onMarkAudioStart(): void;
   onToggleNodes(): void;
+  /** A lighting setup was picked (see params/lightRigs.ts). */
+  onLightRig(name: string): void;
+  /** Opens a Radiance .hdr file as the environment. */
+  onLoadHdri(): void;
+  /** Opens an image as the matcap. */
+  onLoadMatcap(): void;
+  /** Current environment, shown read-only and polled. */
+  envState: { status: string };
   /** `frameGuide.show` was toggled in the panel. */
   onFrameGuide(): void;
   /** Render frame guide state (not a preset parameter: presets leave it alone). */
@@ -118,7 +127,7 @@ export function createPanel(
   for (const def of registry.defs) {
     let folder = folders.get(def.folder);
     if (!folder) {
-      const open: string[] = [FOLDERS.SIM, FOLDERS.FORCES, FOLDERS.LOOK, FOLDERS.LIT, FOLDERS.GLOW];
+      const open: string[] = [FOLDERS.SIM, FOLDERS.FORCES, FOLDERS.LOOK, FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GLOW];
       folder = pane.addFolder({ title: def.folder, expanded: open.includes(def.folder) });
       folders.set(def.folder, folder);
     }
@@ -166,6 +175,44 @@ export function createPanel(
     follow('meshUpAxis', tip(
       simFolder.addButton({ title: 'Clear mesh', index: at + 2 }).on('click', () => hooks.onClearMesh()),
       'Forget the loaded file (mesh shapes fall back to a sphere).',
+    ));
+  }
+
+  const lightsFolder = folders.get(FOLDERS.LIGHTS);
+  if (lightsFolder) {
+    // A one-shot picker: applying a rig sets plain parameters, then it goes back to "—".
+    const rig = { name: '' };
+    const rigApi = lightsFolder.addBinding(rig, 'name', {
+      label: 'Rig',
+      index: 0,
+      options: { '—': '', ...Object.fromEntries(Object.keys(LIGHT_RIGS).map((n) => [n, n])) },
+    });
+    rigApi.on('change', (ev) => {
+      if (!ev.value) return;
+      hooks.onLightRig(ev.value);
+      rig.name = '';
+      queueMicrotask(() => rigApi.refresh());
+    });
+    tip(rigApi, 'Lighting setups: sets the key, fill and back lights, the ambient and the shadows. Everything else (colors, swarm, ground) is kept. Tweak the sliders afterwards.');
+  }
+
+  const envFolder = folders.get(FOLDERS.ENV);
+  if (envFolder) {
+    tip(
+      envFolder.addBinding(hooks.envState, 'status', { label: 'Current', readonly: true, interval: 500, index: 1 }),
+      'The environment in use.',
+    );
+    tip(
+      envFolder.addButton({ title: 'Load HDRI…', index: 2 }).on('click', () => hooks.onLoadHdri()),
+      'Open a Radiance .hdr environment (or drop one onto the window). Free ones: polyhaven.com (1K–4K is plenty).',
+    );
+  }
+  const litFolder = folders.get(FOLDERS.LIT);
+  if (litFolder) {
+    const at = litFolder.children.findIndex((c) => 'key' in c && c.key === 'matcap');
+    follow('matcap', tip(
+      litFolder.addButton({ title: 'Load matcap…', index: at >= 0 ? at + 1 : undefined }).on('click', () => hooks.onLoadMatcap()),
+      'Open a matcap image (a square picture of a shaded sphere; PNG / JPG) or drop one onto the window.',
     ));
   }
 
@@ -234,6 +281,8 @@ export function createPanel(
   const isMesh = () => v.spawnShape === 5 || v.spawnShape === 6;
   const isAnimated = () => isMesh() && hooks.meshState.animated;
   const caching = () => !!v.cacheExport;
+  const shadowsOn = () => !!v.shadows;
+  const groundOn = () => v.groundMode !== 0;
   const shownWhen: Record<string, () => boolean> = {
     shells: () => v.spawnShape === 1,
     meshUpAxis: isMesh,
@@ -242,6 +291,29 @@ export function createPanel(
     meshAnimSpeed: isAnimated,
     meshAnimOffset: isAnimated,
     meshInPlace: isAnimated,
+    roughness: () => v.shadingModel === 1,
+    metallic: () => v.shadingModel === 1,
+    shininess: () => v.shadingModel === 0,
+    matcap: () => v.shadingModel === 2,
+    matcapTint: () => v.shadingModel === 2,
+    envIntensity: () => v.envMode !== 0,
+    envRotation: () => v.envMode !== 0,
+    envBackground: () => v.envMode !== 0,
+    envBlur: () => v.envMode !== 0 && !!v.envBackground,
+    taaFeedback: () => v.antialias === 2 || v.antialias === 3,
+    fxaaSubpixel: () => v.antialias === 1 || v.antialias === 3,
+    sssColor: () => Number(v.sss) > 0,
+    sssDepth: () => Number(v.sss) > 0,
+    sssForward: () => Number(v.sss) > 0,
+    shadowStrength: shadowsOn,
+    shadowSoftness: shadowsOn,
+    shadowBias: shadowsOn,
+    shadowArea: shadowsOn,
+    shadowRes: shadowsOn,
+    groundHeight: groundOn,
+    groundColor: () => v.groundMode === 2,
+    groundShadow: () => v.groundMode === 1,
+    groundFade: groundOn,
     focusDistance: () => !v.autoFocus,
     outAudioStart: () => !!v.outAudioSync,
     cacheFormat: caching,
@@ -252,9 +324,11 @@ export function createPanel(
   };
   function syncVisibility() {
     const lit = registry.num('renderMode') === 0;
-    const litFolder = folders.get(FOLDERS.LIT);
     const glowFolder = folders.get(FOLDERS.GLOW);
-    if (litFolder) litFolder.hidden = !lit;
+    for (const f of [FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS]) {
+      const folder = folders.get(f);
+      if (folder) folder.hidden = !lit;
+    }
     if (glowFolder) glowFolder.hidden = lit;
     for (const [key, shown] of Object.entries(shownWhen)) {
       const hidden = !shown();

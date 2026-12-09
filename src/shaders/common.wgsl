@@ -16,6 +16,14 @@ struct Frame {
   trailHead: u32,  // ring-buffer slot written this frame
   trailFill: u32,  // 1 = (re)initialise every trail slot
   _pad: u32,
+  // Lights (world space, toward the light; computed in Engine.writeFrame)
+  lightViewProj: mat4x4f, // key light shadow map: world -> orthographic clip
+  keyDir: vec4f,          // w = shadow map texel size (world units)
+  fillDir: vec4f,
+  backDir: vec4f,
+  shadowInfo: vec4f,      // x = shadow depth range (world), y = map size (texels), z = shadow area radius
+  prevViewProj: mat4x4f,  // TAA: last frame's view-projection, without its jitter
+  taa: vec4f,             // xy = this frame's jitter (pixels), z = 1: history invalid, w = 1: depth valid (Lit)
 }
 
 @group(0) @binding(0) var<uniform> P: Params;

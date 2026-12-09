@@ -52,3 +52,67 @@ fn fs(v: VOut) -> FOut {
   o.depth = v.viewDepth;
   return o;
 }
+
+// ── Key light shadow map: the same discs, seen from the light ──────────────
+// Each disc gets the world size it has on screen, so the shadow matches what
+// the camera sees (at least most of a texel, so dense surfaces stay closed).
+
+struct SOut {
+  @builtin(position) clip: vec4f,
+  @location(0) uv: vec2f,
+}
+
+@vertex
+fn vsShadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SOut {
+  var corners = array<vec2f, 6>(
+    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
+    vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+  );
+  var o: SOut;
+  let p = pos[ii].xyz;
+  let camDepth = max((F.viewProj * vec4f(p, 1.0)).w, length(p - F.camPos) * 0.25);
+  let pxSize = max(P.pointSize / 1080.0, 1.0 / F.resolution.y);
+  let radius = max(pxSize * camDepth / F.projScale.y, F.keyDir.w * 0.75);
+  let lc = F.lightViewProj * vec4f(p, 1.0);
+  let c = corners[vi];
+  o.clip = vec4f(lc.xy + c * radius / F.shadowInfo.z, lc.z, 1.0);
+  o.uv = c;
+  return o;
+}
+
+@fragment
+fn fsShadow(v: SOut) {
+  if (dot(v.uv, v.uv) > 1.0) {
+    discard;
+  }
+}
+
+// ── Ground plane (Shadows & ground): a big quad in the G-buffer ────────────
+// albedo.a = 0.5 marks ground pixels for shade.wgsl (particles write 1).
+
+struct GOut {
+  @builtin(position) clip: vec4f,
+  @location(0) viewDepth: f32,
+}
+
+@vertex
+fn vsGround(@builtin(vertex_index) vi: u32) -> GOut {
+  var corners = array<vec2f, 6>(
+    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
+    vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+  );
+  let extent = P.groundFade * 1.25;
+  let c = corners[vi] * extent;
+  var o: GOut;
+  o.clip = F.viewProj * vec4f(c.x, P.groundHeight, c.y, 1.0);
+  o.viewDepth = o.clip.w;
+  return o;
+}
+
+@fragment
+fn fsGround(v: GOut) -> FOut {
+  var o: FOut;
+  o.albedo = vec4f(srgbToLinear(P.groundColor), 0.5);
+  o.depth = v.viewDepth;
+  return o;
+}
