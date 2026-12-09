@@ -4,7 +4,7 @@ import { applyModulation, loadSlots, modulatable, newSlots } from './audio/modul
 import { OrbitCamera } from './camera';
 import { initGpu } from './gpu/device';
 import { Engine } from './gpu/engine';
-import { MESH_ACCEPT, MESH_EXTENSIONS, clearMeshFile, loadMesh, loadMeshFile, saveMeshFile } from './mesh/loader';
+import { MESH_ACCEPT, MESH_EXTENSIONS, clearMeshFile, loadMesh, loadMeshFile, saveMeshFile, type MeshAnimation } from './mesh/loader';
 import { NodeEditor } from './nodes/editor';
 import { NodeGraph } from './nodes/graph';
 import { OUTPUT_SIZES, PARAM_DEFS } from './params/defs';
@@ -116,7 +116,33 @@ async function boot() {
 
   // ── Loaded 3D mesh (spawn shapes "Mesh surface" / "Mesh vertices") ──
   const NO_MESH = 'none';
-  const meshState = { status: NO_MESH };
+  const meshState = { status: NO_MESH, clip: '', animated: false };
+  /** Animation of the loaded file, if it has clips. */
+  let meshAnim: MeshAnimation | null = null;
+  /** Live animation clock (seconds, follows Time scale and Paused). */
+  let meshClock = 0;
+  let lastPose = '';
+  /**
+   * Poses the animated mesh at `clock` seconds of playback (plus the offset)
+   * and uploads it. Skipped when nothing changed (held pose, paused).
+   */
+  function poseMesh(clock: number) {
+    const shape = registry.values.spawnShape;
+    if (!meshAnim || (shape !== 5 && shape !== 6)) return;
+    const clips = meshAnim.clips;
+    const ci = Math.max(0, Math.min(clips.length - 1, Math.round(registry.num('meshClip'))));
+    const { name, duration } = clips[ci];
+    const t = registry.num('meshAnimOffset') + (registry.bool('meshAnimate') ? clock * registry.num('meshAnimSpeed') : 0);
+    const wrapped = ((t % duration) + duration) % duration;
+    const inPlace = registry.bool('meshInPlace');
+    const zUp = registry.num('meshUpAxis') > 0;
+    const key = `${ci}|${wrapped}|${inPlace}|${zUp}`;
+    if (key !== lastPose) {
+      lastPose = key;
+      engine.poseMesh(meshAnim.pose(ci, wrapped, inPlace, zUp));
+    }
+    meshState.clip = `${ci + 1}/${clips.length} ${name} · ${wrapped.toFixed(2)} / ${duration.toFixed(2)} s`;
+  }
   /** Bumped per load / clear, so a slow parse never replaces a newer mesh. */
   let meshToken = 0;
   /**
@@ -131,7 +157,13 @@ async function boot() {
       const mesh = await loadMesh(name, data);
       if (token !== meshToken) return;
       engine.setMesh(mesh);
-      meshState.status = `${name} · ${mesh.triangleCount.toLocaleString()} tris · ${mesh.vertexCount.toLocaleString()} verts`;
+      meshAnim = mesh.anim ?? null;
+      lastPose = '';
+      meshState.animated = Boolean(meshAnim);
+      meshState.clip = '';
+      const clipsText = meshAnim ? ` · ${meshAnim.clips.length} clip${meshAnim.clips.length > 1 ? 's' : ''}` : '';
+      meshState.status = `${name} · ${mesh.triangleCount.toLocaleString()} tris · ${mesh.vertexCount.toLocaleString()} verts${clipsText}`;
+      panel.refresh(); // animation controls show only for animated files
       if (select) {
         // Surface for meshes, vertices for point clouds (switchable afterwards).
         applyValues({ spawnShape: mesh.triangleCount > 0 ? 5 : 6 }, false);
@@ -160,7 +192,11 @@ async function boot() {
     if (renderBusy('Clearing the mesh')) return;
     meshToken++;
     engine.setMesh(null);
+    meshAnim = null;
+    meshState.animated = false;
+    meshState.clip = '';
     meshState.status = NO_MESH;
+    panel.refresh();
     void clearMeshFile();
   }
   loadMeshFile()
@@ -330,6 +366,8 @@ async function boot() {
       const features = analyze(time, dt);
       if (features) applyModulation(registry, slots, features);
       graph.evaluate({ time, dt, audio: features ?? SILENT });
+      // The mesh animation runs on the render clock: frame 0 = Animation offset.
+      poseMesh(time * registry.num('timeScale'));
     };
     rendering = true;
     camera.enabled = false;
@@ -380,7 +418,8 @@ async function boot() {
     const { camera: view, ...values } = preset;
     // Presets without a `modulation` entry keep the current slots. The mesh up
     // axis belongs to the loaded file, not to a look, so it is kept too.
-    applyValues({ meshUpAxis: registry.values.meshUpAxis, ...values }, true);
+    const keep = ['meshUpAxis', 'meshClip', 'meshInPlace'].map((k) => [k, registry.values[k]]);
+    applyValues({ ...Object.fromEntries(keep), ...values }, true);
     panel.setPreset(name);
     camera.reset(view);
     engine.respawn();
@@ -618,6 +657,8 @@ async function boot() {
     editor.tick(now);
     audioState.status = audio.status;
 
+    if (!registry.bool('paused')) meshClock += dt * registry.num('timeScale');
+    poseMesh(meshClock);
     camera.viewScale = frameGuide.show ? layoutFrameGuide() : 1;
     camera.update(dt, registry.num('autoRotate'));
     engine.frame(camera.matrices(w / h), dt);

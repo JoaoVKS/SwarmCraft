@@ -26,7 +26,7 @@ export interface PanelHooks {
   onLoadMesh(): void;
   onClearMesh(): void;
   /** Loaded mesh description, shown read-only and polled. */
-  meshState: { status: string };
+  meshState: { status: string; clip: string; animated: boolean };
 }
 
 /** Audio controls that are not plain parameters: sources, meters, modulation slots. */
@@ -146,6 +146,13 @@ export function createPanel(
 
   const simFolder = folders.get(FOLDERS.SIM);
   if (simFolder) {
+    const clipAt = simFolder.children.findIndex((c) => 'key' in c && c.key === 'meshAnimate');
+    if (clipAt >= 0) {
+      follow('meshAnimate', tip(
+        simFolder.addBinding(hooks.meshState, 'clip', { label: 'Clip', readonly: true, interval: 200, index: clipAt }),
+        'Animation clip being played: number / count, name, and the current time in it.',
+      ));
+    }
     let at = simFolder.children.findIndex((c) => 'key' in c && c.key === 'meshUpAxis');
     at = at >= 0 ? at : simFolder.children.length;
     follow('meshUpAxis', tip(
@@ -225,10 +232,16 @@ export function createPanel(
   // values, not node-driven ones, so rows don't flicker while modulated).
   const v = registry.values;
   const isMesh = () => v.spawnShape === 5 || v.spawnShape === 6;
+  const isAnimated = () => isMesh() && hooks.meshState.animated;
   const caching = () => !!v.cacheExport;
   const shownWhen: Record<string, () => boolean> = {
     shells: () => v.spawnShape === 1,
     meshUpAxis: isMesh,
+    meshAnimate: isAnimated,
+    meshClip: isAnimated,
+    meshAnimSpeed: isAnimated,
+    meshAnimOffset: isAnimated,
+    meshInPlace: isAnimated,
     focusDistance: () => !v.autoFocus,
     outAudioStart: () => !!v.outAudioSync,
     cacheFormat: caching,

@@ -76,6 +76,10 @@ interface Pipelines {
   packVel: GPUComputePipeline;
   packAge: GPUComputePipeline;
   init: GPUComputePipeline;
+  /** Animated meshes: anchor particles, then follow the posed mesh. */
+  bind: GPUComputePipeline;
+  deform: GPUComputePipeline;
+  deformSnap: GPUComputePipeline;
   simulate: GPUComputePipeline;
   lit: GPURenderPipeline;
   shade: GPUComputePipeline;
@@ -141,7 +145,7 @@ export class Engine {
 
   private readonly bgl: Record<
     | 'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom'
-    | 'composite' | 'pack' | 'presentAccum' | 'mesh',
+    | 'composite' | 'pack' | 'presentAccum' | 'mesh' | 'anim',
     GPUBindGroupLayout
   >;
   private readonly linearSampler: GPUSampler;
@@ -241,6 +245,16 @@ export class Engine {
           storage(2, C, 'read-only-storage'),
           uniform(3, C),
           storage(4, C, 'read-only-storage'),
+        ],
+      }),
+      anim: d.createBindGroupLayout({
+        label: 'anim',
+        entries: [
+          storage(0, C, 'storage'),
+          storage(1, C, 'read-only-storage'),
+          storage(2, C, 'read-only-storage'),
+          storage(3, C, 'read-only-storage'),
+          uniform(4, C),
         ],
       }),
       draw: d.createBindGroupLayout({
@@ -404,6 +418,11 @@ export class Engine {
         exportEntry('packVel'),
         exportEntry('packAge'),
       ]);
+      const deformModule = await moduleFor('deform', src.deform);
+      const deformLayout = layout(b.sim, b.anim);
+      const deformEntry = (entryPoint: string) =>
+        d.createComputePipelineAsync({ label: `deform.${entryPoint}`, layout: deformLayout, compute: { module: deformModule, entryPoint } });
+      const [bind, deform, deformSnap] = await Promise.all([deformEntry('bind'), deformEntry('deform'), deformEntry('deformSnap')]);
       const [init, simulate, shade, splat, resolve, lit, present] = await Promise.all([
         compute('init', src.init, layout(b.sim, b.mesh)),
         compute('simulate', src.simulate, layout(b.sim)),
@@ -488,7 +507,7 @@ export class Engine {
 
       if (errors.length) return errors.join('\n');
       this.pipes = {
-        init, simulate, shade, splat, resolve, lit, present, bounds, packPos, packColor, packVel, packAge,
+        init, bind, deform, deformSnap, simulate, shade, splat, resolve, lit, present, bounds, packPos, packColor, packVel, packAge,
         bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum,
       };
       return null;
@@ -509,6 +528,15 @@ export class Engine {
   // ── Loaded mesh for the mesh spawn shapes ──
   private meshBufs: GPUBuffer[] = [];
   private meshBind: GPUBindGroup | null = null;
+  /** Animated mesh: posed vertices (xyz + packed normal) and triangle indices. */
+  private meshAnimated = false;
+  private meshPosed = false;
+  private animVerts?: GPUBuffer;
+  private animSources?: { cdf: GPUBuffer; idx: GPUBuffer; info: GPUBuffer };
+  private anchors?: GPUBuffer;
+  private anchorsCount = 0;
+  private anchorsValid = false;
+  private animBind: GPUBindGroup | null = null;
 
   /** Uploads a loaded mesh (or clears it with null) and respawns. */
   setMesh(
@@ -518,8 +546,10 @@ export class Engine {
       vertices: Float32Array;
       triangleNormals: Uint32Array;
       vertexNormals: Uint32Array;
+      indices: Uint32Array;
       triangleCount: number;
       vertexCount: number;
+      anim?: unknown;
     } | null,
   ): void {
     for (const b of this.meshBufs) b.destroy();
@@ -552,7 +582,48 @@ export class Engine {
       layout: this.bgl.mesh,
       entries: [tris, cdf, verts, info, nrm].map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
+    this.meshAnimated = Boolean(mesh?.anim);
+    this.meshPosed = false;
+    this.animBind = null;
+    this.anchorsValid = false;
+    if (this.meshAnimated && mesh) {
+      const idx = upload('meshIdx', mesh.indices, S);
+      this.animVerts = upload('animVerts', new Float32Array(mesh.vertexCount * 4), S);
+      this.animSources = { cdf, idx, info };
+    } else {
+      this.animVerts = undefined;
+      this.animSources = undefined;
+      this.anchors?.destroy();
+      this.anchors = undefined;
+      this.anchorsCount = 0;
+    }
     this.respawn();
+  }
+
+  /** Uploads a pose from MeshAnimation.pose() (animated meshes only). */
+  poseMesh(vertices: ArrayBuffer): void {
+    if (!this.animVerts || vertices.byteLength !== this.animVerts.size) return;
+    this.device.queue.writeBuffer(this.animVerts, 0, vertices);
+    this.meshPosed = true;
+  }
+
+  /** Bind group for the deform passes, with an anchor buffer sized to the particle count. */
+  private animGroup(): GPUBindGroup | null {
+    if (!this.animVerts || !this.animSources) return null;
+    if (!this.anchors || this.anchorsCount !== this.count) {
+      this.anchors?.destroy();
+      this.anchors = this.device.createBuffer({ label: 'anchors', size: Math.max(16, this.count * 8), usage: GPUBufferUsage.STORAGE });
+      this.anchorsCount = this.count;
+      this.anchorsValid = false;
+      this.animBind = null;
+    }
+    const s = this.animSources;
+    this.animBind ??= this.device.createBindGroup({
+      label: 'anim',
+      layout: this.bgl.anim,
+      entries: [this.anchors, s.cdf, this.animVerts, s.idx, s.info].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+    return this.animBind;
   }
 
   private meshGroup(): GPUBindGroup {
@@ -994,6 +1065,22 @@ export class Engine {
         pass.setBindGroup(1, this.meshGroup());
         this.dispatchParticles(pass);
         this.needInit = false;
+        this.anchorsValid = false;
+      }
+      // Animated mesh: rest positions follow the current pose (uploaded by poseMesh).
+      const shape = reg.num('spawnShape');
+      const animGroup = this.meshAnimated && this.meshPosed && (shape === 5 || shape === 6) ? this.animGroup() : null;
+      if (animGroup) {
+        pass.setBindGroup(1, animGroup);
+        if (!this.anchorsValid) {
+          pass.setPipeline(pipes.bind);
+          this.dispatchParticles(pass);
+          pass.setPipeline(pipes.deformSnap);
+          this.anchorsValid = true;
+        } else {
+          pass.setPipeline(pipes.deform);
+        }
+        this.dispatchParticles(pass);
       }
       if (simDt > 0) {
         pass.setPipeline(pipes.simulate);

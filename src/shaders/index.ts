@@ -2,6 +2,7 @@
 // pipelines without resetting the simulation (see main.ts).
 import common from './common.wgsl?raw';
 import init from './init.wgsl?raw';
+import deform from './deform.wgsl?raw';
 import simulate from './simulate.wgsl?raw';
 import litDraw from './litDraw.wgsl?raw';
 import shade from './shade.wgsl?raw';
@@ -19,6 +20,7 @@ import composite from './composite.wgsl?raw';
 export interface ShaderSources {
   common: string;
   init: string;
+  deform: string;
   simulate: string;
   litDraw: string;
   shade: string;
@@ -37,6 +39,7 @@ export interface ShaderSources {
 export const shaderSources: ShaderSources = {
   common,
   init,
+  deform,
   simulate,
   litDraw,
   shade,
