@@ -7,6 +7,10 @@
 // litDraw.wgsl) are a shadow catcher or a lit floor.
 // Shading models: Classic (wrapped Lambert + Blinn-Phong), PBR (GGX with
 // image-based lighting from the environment), Matcap (a sphere image).
+// Voxel GI (voxel.wgsl builds the grid): cones traced through it add bounce
+// light, occlusion and (PBR) glossy reflections of the swarm itself.
+// Volumetric fog is marched along every pixel's view ray, lit by the key
+// light through its shadow map (light shafts) and by the voxel grid.
 
 @group(1) @binding(0) var albedoTex: texture_2d<f32>;
 @group(1) @binding(1) var depthTex: texture_2d<f32>;
@@ -17,6 +21,8 @@
 @group(1) @binding(6) var envSamp: sampler;
 @group(1) @binding(7) var<uniform> E: EnvInfo;
 @group(1) @binding(8) var matcapTex: texture_2d<f32>;
+@group(1) @binding(9) var voxTex: texture_3d<f32>;
+@group(1) @binding(10) var voxSamp: sampler;
 
 /** Environment (gpu/environment.ts): SH radiance coefficients + x = loaded, y = mip count. */
 struct EnvInfo {
@@ -248,6 +254,157 @@ fn envDiffuse(nIn: vec3f) -> vec3f {
   return max(e, vec3f(0.0)) / PI;
 }
 
+// ── Voxel cone tracing ────────────────────────────────────────────────────
+
+fn voxelsOn() -> bool {
+  return F.voxelInfo.z > 0.5;
+}
+
+fn voxelSize() -> f32 {
+  return F.voxelBox.w / F.voxelInfo.x;
+}
+
+/**
+ * Light gathered along a cone from `origin` (premultiplied rgb, a = opacity).
+ * `aperture` is tan(half angle): the sample footprint grows with distance
+ * and is read from the matching mip level.
+ */
+fn coneTrace(origin: vec3f, dir: vec3f, aperture: f32, maxDist: f32) -> vec4f {
+  let vs = voxelSize();
+  let maxLod = F.voxelInfo.y - 1.0;
+  var dist = vs;
+  var acc = vec4f(0.0);
+  for (var k = 0u; k < 32u; k++) {
+    if (dist > maxDist || acc.a > 0.97) {
+      break;
+    }
+    let diam = max(vs, 2.0 * aperture * dist);
+    let lod = log2(diam / vs);
+    if (lod > maxLod) {
+      break;
+    }
+    let uvw = (origin + dir * dist - F.voxelBox.xyz) / F.voxelBox.w;
+    if (any(uvw < vec3f(0.0)) || any(uvw > vec3f(1.0))) {
+      break;
+    }
+    let s = textureSampleLevel(voxTex, voxSamp, uvw, lod);
+    // Opacity is per cell crossed; steps are half a footprint long.
+    let a = 1.0 - sqrt(max(1.0 - s.a, 0.0));
+    let c = s.rgb * (a / max(s.a, 1e-4));
+    acc += (1.0 - acc.a) * vec4f(c, a);
+    dist += diam * 0.5;
+  }
+  return acc;
+}
+
+/** Diffuse bounce light around world normal `n` (rgb) and its occlusion (a): six 60° cones. */
+fn voxelDiffuse(wp: vec3f, n: vec3f, jitter: f32) -> vec4f {
+  let origin = wp + n * voxelSize() * 1.5;
+  let maxDist = F.voxelBox.w * 0.6;
+  let t = normalize(cross(n, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.9)));
+  let b = cross(n, t);
+  var sum = coneTrace(origin, n, 0.577, maxDist) * 0.25;
+  for (var k = 0u; k < 5u; k++) {
+    let ang = f32(k) * (TAU / 5.0) + jitter;
+    let dir = normalize(n * 0.5 + (t * cos(ang) + b * sin(ang)) * 0.866);
+    sum += coneTrace(origin, dir, 0.577, maxDist) * 0.15;
+  }
+  return sum;
+}
+
+// ── Volumetric fog ─────────────────────────────────────────────────────────
+
+const FOG_STEPS: u32 = 32u;
+
+/** Henyey-Greenstein phase, normalized so isotropic scattering = 1. */
+fn phaseHG(cosT: f32, g: f32) -> f32 {
+  let g2 = g * g;
+  return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosT, 1e-4), 1.5);
+}
+
+/** Key light reaching a point in the air (one filtered shadow map tap). */
+fn fogShadow(wp: vec3f) -> f32 {
+  if (P.shadows < 0.5) {
+    return 1.0;
+  }
+  let lc = F.lightViewProj * vec4f(wp, 1.0);
+  let uv = vec2f(lc.x * 0.5 + 0.5, 0.5 - lc.y * 0.5);
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || lc.z >= 1.0) {
+    return 1.0;
+  }
+  return textureSampleCompareLevel(shadowMap, shadowCmp, uv, lc.z - F.keyDir.w / F.shadowInfo.x);
+}
+
+/**
+ * Fog between the camera and the surface at distance `tMax` along world
+ * direction `dir`, inside a sphere around the orbit target that fades at
+ * its edge. Returns the color seen through it.
+ */
+fn applyFog(col: vec3f, dir: vec3f, tMax: f32, px: vec2i) -> vec3f {
+  if (P.fog < 0.5 || P.fogDensity <= 0.0) {
+    return col;
+  }
+  let center = F.voxelBox.xyz + F.voxelBox.w * 0.5;
+  let radius = F.shadowInfo.z * P.fogSize;
+  let oc = F.camPos - center;
+  let bq = dot(oc, dir);
+  let disc = bq * bq - (dot(oc, oc) - radius * radius);
+  if (disc <= 0.0) {
+    return col;
+  }
+  let h = sqrt(disc);
+  let t0 = max(-bq - h, 0.0);
+  let t1 = min(-bq + h, tMax);
+  if (t1 <= t0) {
+    return col;
+  }
+  // Interleaved gradient noise; it moves every frame under TAA, which averages it.
+  var noise = fract(52.9829189 * fract(dot(vec2f(px), vec2f(0.06711056, 0.00583715))));
+  if (F.taa.x != 0.0 || F.taa.y != 0.0) {
+    noise = fract(noise + f32(F.frame % 64u) * 0.618034);
+  }
+  let dt = (t1 - t0) / f32(FOG_STEPS);
+  let keyC = srgbToLinear(P.lightColor) * P.lightIntensity * phaseHG(dot(dir, F.keyDir.xyz), P.fogAnisotropy);
+  var ambient = (srgbToLinear(P.ambientSky) + srgbToLinear(P.ambientGround)) * 0.5 * P.ambient;
+  if (E.info.x > 0.5) {
+    ambient += E.sh[0].rgb * (0.886227 / PI) * P.envIntensity;
+  }
+  let tint = srgbToLinear(P.fogColor);
+  let glowLod = min(2.0, F.voxelInfo.y - 1.0);
+  var trans = 1.0;
+  var light = vec3f(0.0);
+  for (var k = 0u; k < FOG_STEPS; k++) {
+    let t = t0 + (f32(k) + noise) * dt;
+    let p = F.camPos + dir * t;
+    let edge = 1.0 - smoothstep(0.55, 1.0, length(p - center) / radius);
+    // Density is optical depth per scene-area radius, so it reads the same at any scale.
+    let sigma = P.fogDensity / F.shadowInfo.z * edge;
+    if (sigma <= 0.0) {
+      continue;
+    }
+    var inscatter = keyC * fogShadow(p) + ambient;
+    if (voxelsOn() && P.fogGlow > 0.0) {
+      // Light from nearby particles (mostly the glowing ones), blurred.
+      let uvw = (p - F.voxelBox.xyz) / F.voxelBox.w;
+      if (all(uvw >= vec3f(0.0)) && all(uvw <= vec3f(1.0))) {
+        inscatter += textureSampleLevel(voxTex, voxSamp, uvw, glowLod).rgb * P.fogGlow;
+      }
+    }
+    let stepT = exp(-sigma * dt);
+    light += trans * (1.0 - stepT) * inscatter * tint;
+    trans *= stepT;
+  }
+  return col * trans + light;
+}
+
+/** Writes the final color of pixel `px` (surface at view depth d, 0 = background) with fog. */
+fn finish(px: vec2i, col: vec3f, d: f32) {
+  let ray = viewPos(px, 1.0); // view depth 1 along this pixel
+  let dir = transpose(viewRot()) * normalize(ray);
+  let tMax = select(1e9, d * length(ray), d > 0.0);
+  textureStore(hdrOut, px, vec4f(applyFog(col, dir, tMax, px), 1.0));
+}
+
 /** Background seen through pixel `px`: the environment, or the flat background color. */
 fn background(px: vec2i) -> vec3f {
   if (E.info.x > 0.5 && P.envBackground > 0.5) {
@@ -266,12 +423,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let bg = background(px);
   let d = loadDepth(px);
   if (d <= 0.0) {
-    textureStore(hdrOut, px, vec4f(bg, 1.0));
+    finish(px, bg, 0.0);
     return;
   }
   let gbuf = textureLoad(albedoTex, px, 0);
   let albedo = gbuf.rgb;
   let isGround = gbuf.a < 0.75;
+  let emitted = albedo * max(gbuf.a - 1.0, 0.0);
   let scale = F.resolution.y / 1080.0;
   let vp = viewPos(px, d);
   let V = normalize(-vp);
@@ -340,12 +498,20 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let shadow = keyShadow(toWorld(viewPos(px, sheetD)), nW, jitter);
 
+  // Voxel GI: bounce light and occlusion from the rest of the swarm.
+  var gi = vec4f(0.0);
+  if (voxelsOn() && P.gi > 0.5) {
+    gi = voxelDiffuse(toWorld(viewPos(px, sheetD)), nW, jitter);
+  }
+  let giOcc = 1.0 - gi.a * P.giOcclusion;
+  let bounce = gi.rgb * P.giIntensity;
+
   // Ground fades into the background with distance (no hard horizon).
   let fade = 1.0 - smoothstep(P.groundFade * 0.55, P.groundFade, length(wp.xz));
   if (isGround && u32(P.groundMode) == 1u) {
     // Shadow catcher: the background, darkened by key shadows and contact AO.
-    let dark = (1.0 - (1.0 - shadow) * P.groundShadow) * ao;
-    textureStore(hdrOut, px, vec4f(bg * mix(1.0, dark, fade), 1.0));
+    let dark = (1.0 - (1.0 - shadow) * P.groundShadow) * ao * mix(1.0, giOcc, P.groundShadow);
+    finish(px, bg * mix(1.0, dark, fade), d);
     return;
   }
 
@@ -354,8 +520,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let muv = vec2f(n.x, -n.y) * 0.485 + 0.5;
     let mc = srgbToLinear(textureSampleLevel(matcapTex, envSamp, muv, 0.0).rgb);
     let tint = mix(vec3f(1.0), albedo * 1.6, P.matcapTint);
-    let lit = mc * tint * ao * mix(1.0, shadow, P.shadowStrength * 0.6);
-    textureStore(hdrOut, px, vec4f(lit, 1.0));
+    let lit = mc * tint * ao * giOcc * mix(1.0, shadow, P.shadowStrength * 0.6) + emitted;
+    finish(px, lit, d);
     return;
   }
 
@@ -376,6 +542,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (envOn) {
     ambient += envDiffuse(nW) * P.envIntensity;
   }
+  // Occluded ambient plus the light bounced off nearby particles.
+  ambient = ambient * giOcc + bounce;
 
   let diffuse = keyC * key.x + fillC * fill.x + backC * back.x;
   // clamp: dot(n, V) can round to slightly above 1, and pow(negative, y) is NaN.
@@ -392,30 +560,40 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
              + ggxTerm(n, V, backL, rough, F0) * backC;
     var reflection = vec3f(0.0);
     let nv = clamp(dot(n, V), 1e-4, 1.0);
+    let rW = transpose(R) * reflect(-V, n);
     if (envOn) {
-      let rW = transpose(R) * reflect(-V, n);
       let lod = sqrt(rough) * (E.info.y - 1.0) * 0.85;
-      reflection = envRadiance(rW, lod) * P.envIntensity * envBrdf(F0, rough, nv);
+      reflection = envRadiance(rW, lod) * P.envIntensity;
     } else {
       // No environment: reflect the hemisphere ambient so metals aren't black.
-      reflection = sky * P.ambient * envBrdf(F0, rough, nv);
+      reflection = sky * P.ambient;
     }
+    if (voxelsOn() && P.gi > 0.5 && P.giReflections > 0.5) {
+      // Glossy reflection of the swarm: a cone as wide as the highlight, in
+      // front of the environment.
+      let origin = toWorld(viewPos(px, sheetD)) + nW * voxelSize() * 2.0;
+      let cone = coneTrace(origin, rW, clamp(rough * rough * 1.2, 0.03, 0.9), F.voxelBox.w);
+      reflection = reflection * (1.0 - cone.a) + cone.rgb * P.giIntensity;
+    }
+    reflection *= envBrdf(F0, rough, nv);
     lit = kd * (ambient * ao + diffuse * mix(1.0, ao, 0.5))
         + spec * ao
         + reflection * ao
         + albedo * rim
-        + kd * sss * ao;
+        + kd * sss * ao
+        + emitted;
   } else {
     // Highlights scaled so the default key light (1.8) keeps its historical strength.
     let specular = (keyC * key.y + fillC * fill.y + backC * back.y) * (P.specular / 1.8);
     lit = albedo * (ambient * ao + diffuse * mix(1.0, ao, 0.5))
         + specular * ao
         + albedo * rim
-        + albedo * sss * ao;
+        + albedo * sss * ao
+        + emitted;
   }
   if (isGround) {
     // Visible floor: matte (no highlight or rim), faded into the background.
     lit = mix(bg, albedo * (ambient * ao + diffuse * mix(1.0, ao, 0.5)), fade);
   }
-  textureStore(hdrOut, px, vec4f(lit, 1.0));
+  finish(px, lit, d);
 }

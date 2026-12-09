@@ -15,6 +15,7 @@ const LIT = 'Lit shading';
 const LIGHTS = 'Lights';
 const SHADOWS = 'Shadows & ground';
 const ENV = 'Environment (HDRI)';
+const GI = 'GI & fog';
 const GLOW = 'Glow';
 
 export const SPAWN_SHAPES = {
@@ -32,6 +33,10 @@ export const RENDER_MODES = { Lit: 0, Glow: 1 };
 export const GROUND_MODES = { Off: 0, 'Shadow catcher': 1, Floor: 2 };
 
 export const SHADOW_SIZES = { '1024': 1024, '2048': 2048, '4096': 4096 };
+
+export const VOXEL_SIZES = { '32³': 32, '64³': 64, '96³': 96, '128³': 128 };
+
+export const EMISSION_MASKS = { 'All particles': 0, 'By color ramp': 1, 'Random sparks': 2 };
 
 /** Output resolutions for offline rendering (value = index into OUTPUT_SIZES). */
 export const OUTPUT_SIZES: [string, number, number][] = [
@@ -132,6 +137,9 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'sssColor', label: 'Scatter color', folder: LIT, kind: 'color', default: { r: 1, g: 0.45, b: 0.3 } },
   { key: 'sssDepth', label: 'Scatter distance', folder: LIT, kind: 'float', default: 0.25, min: 0.01, max: 2, step: 0.005 },
   { key: 'sssForward', label: 'Forward scatter', folder: LIT, kind: 'float', default: 0.5, min: 0, max: 1, step: 0.01 },
+  { key: 'emission', label: 'Emission', folder: LIT, kind: 'float', default: 0, min: 0, max: 20, step: 0.05 },
+  { key: 'emissionMask', label: 'Emitting particles', folder: LIT, kind: 'enum', default: 0, options: EMISSION_MASKS },
+  { key: 'emissionThreshold', label: 'Emission threshold', folder: LIT, kind: 'float', default: 0.6, min: 0, max: 1, step: 0.01 },
 
   // ── Lights (directions are turned into vectors on the CPU, see Engine.writeFrame) ──
   { key: 'lightsFollowCamera', label: 'Lights follow camera', folder: LIGHTS, kind: 'bool', default: false, cpu: true },
@@ -163,13 +171,27 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'shadowStrength', label: 'Shadow strength', folder: SHADOWS, kind: 'float', default: 0.85, min: 0, max: 1, step: 0.01 },
   { key: 'shadowSoftness', label: 'Softness (light size °)', folder: SHADOWS, kind: 'float', default: 3, min: 0, max: 20, step: 0.1 },
   { key: 'shadowBias', label: 'Shadow bias', folder: SHADOWS, kind: 'float', default: 1.5, min: 0, max: 8, step: 0.05 },
-  { key: 'shadowArea', label: 'Shadow area (radius)', folder: SHADOWS, kind: 'float', default: 2.2, min: 0.5, max: 12, step: 0.05, cpu: true },
+  { key: 'shadowArea', label: 'Scene area (radius)', folder: SHADOWS, kind: 'float', default: 2.2, min: 0.5, max: 12, step: 0.05, cpu: true },
   { key: 'shadowRes', label: 'Shadow map size', folder: SHADOWS, kind: 'enum', default: 2048, options: SHADOW_SIZES, cpu: true },
   { key: 'groundMode', label: 'Ground', folder: SHADOWS, kind: 'enum', default: 0, options: GROUND_MODES },
   { key: 'groundHeight', label: 'Ground height', folder: SHADOWS, kind: 'float', default: -1.1, min: -6, max: 3, step: 0.01 },
   { key: 'groundColor', label: 'Floor color', folder: SHADOWS, kind: 'color', default: { r: 0.55, g: 0.55, b: 0.55 } },
   { key: 'groundShadow', label: 'Ground shadow darkness', folder: SHADOWS, kind: 'float', default: 0.75, min: 0, max: 1, step: 0.01 },
   { key: 'groundFade', label: 'Ground fade distance', folder: SHADOWS, kind: 'float', default: 6, min: 0.5, max: 40, step: 0.1 },
+
+  // ── Global illumination (voxel grid, see voxel.wgsl) and volumetric fog ──
+  { key: 'gi', label: 'Voxel GI', folder: GI, kind: 'bool', default: false },
+  { key: 'giIntensity', label: 'Bounce light', folder: GI, kind: 'float', default: 1, min: 0, max: 6, step: 0.01 },
+  { key: 'giOcclusion', label: 'GI occlusion', folder: GI, kind: 'float', default: 0.6, min: 0, max: 1, step: 0.01 },
+  { key: 'giReflections', label: 'Reflect the swarm (PBR)', folder: GI, kind: 'bool', default: true },
+  { key: 'giDensity', label: 'Particle opacity', folder: GI, kind: 'float', default: 1, min: 0.02, max: 8, step: 0.01 },
+  { key: 'giRes', label: 'Voxel resolution', folder: GI, kind: 'enum', default: 64, options: VOXEL_SIZES, cpu: true },
+  { key: 'fog', label: 'Volumetric fog', folder: GI, kind: 'bool', default: false },
+  { key: 'fogDensity', label: 'Fog density', folder: GI, kind: 'float', default: 0.04, min: 0, max: 2, step: 0.005 },
+  { key: 'fogColor', label: 'Fog color', folder: GI, kind: 'color', default: { r: 1, g: 1, b: 1 } },
+  { key: 'fogAnisotropy', label: 'Fog forward scatter', folder: GI, kind: 'float', default: 0.3, min: -0.9, max: 0.95, step: 0.01 },
+  { key: 'fogSize', label: 'Fog extent (× scene area)', folder: GI, kind: 'float', default: 1.6, min: 0.5, max: 4, step: 0.01 },
+  { key: 'fogGlow', label: 'Fog lit by particles', folder: GI, kind: 'float', default: 1, min: 0, max: 10, step: 0.01 },
 
   // ── Glow ─────────────────────────────────────────────────────────────────
   { key: 'glowGain', label: 'Gain per particle', folder: GLOW, kind: 'float', default: 0.15, min: 0, max: 4, step: 0.005 },
@@ -224,4 +246,4 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'cacheAgeLayer', label: 'Cache: age + layer', folder: RENDER, kind: 'bool', default: false, cpu: true },
 ];
 
-export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, LIGHTS, ENV, SHADOWS, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };
+export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, LIGHTS, ENV, SHADOWS, GI, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };

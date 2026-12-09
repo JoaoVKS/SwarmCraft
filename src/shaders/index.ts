@@ -18,6 +18,7 @@ import trailDraw from './trailDraw.wgsl?raw';
 import composite from './composite.wgsl?raw';
 import fxaa from './fxaa.wgsl?raw';
 import taa from './taa.wgsl?raw';
+import voxel from './voxel.wgsl?raw';
 
 export interface ShaderSources {
   common: string;
@@ -38,6 +39,7 @@ export interface ShaderSources {
   composite: string;
   fxaa: string;
   taa: string;
+  voxel: string;
 }
 
 export const shaderSources: ShaderSources = {
@@ -59,4 +61,5 @@ export const shaderSources: ShaderSources = {
   composite,
   fxaa,
   taa,
+  voxel,
 };

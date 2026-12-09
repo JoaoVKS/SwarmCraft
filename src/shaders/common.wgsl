@@ -24,6 +24,8 @@ struct Frame {
   shadowInfo: vec4f,      // x = shadow depth range (world), y = map size (texels), z = shadow area radius
   prevViewProj: mat4x4f,  // TAA: last frame's view-projection, without its jitter
   taa: vec4f,             // xy = this frame's jitter (pixels), z = 1: history invalid, w = 1: depth valid (Lit)
+  voxelBox: vec4f,        // voxel grid (GI / fog): xyz = min corner (world), w = edge length
+  voxelInfo: vec4f,       // x = resolution, y = mip count, z = 1: grid built this frame
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -71,7 +73,8 @@ fn ramp(t: f32) -> vec3f {
 }
 
 // p = (pos, age), v = (vel, life), r = (rest, layer)
-fn particleColor(i: u32, p: vec4f, v: vec4f, r: vec4f) -> vec3f {
+// Position along the color ramp (before clamping).
+fn colorT(i: u32, p: vec4f, v: vec4f, r: vec4f) -> f32 {
   var t: f32;
   switch (u32(P.colorBy)) {
     case 0u: { t = length(p.xyz - r.xyz); }
@@ -80,8 +83,33 @@ fn particleColor(i: u32, p: vec4f, v: vec4f, r: vec4f) -> vec3f {
     case 3u: { t = p.y * 0.5 + 0.5; }
     default: { t = select(p.w * 0.1, p.w / v.w, v.w < IMMORTAL * 0.5); }
   }
-  t = t * P.colorScale + P.colorOffset + (rand2(i, 7u) - 0.5) * P.colorJitter;
-  return ramp(t);
+  return t * P.colorScale + P.colorOffset + (rand2(i, 7u) - 0.5) * P.colorJitter;
+}
+
+fn particleColor(i: u32, p: vec4f, v: vec4f, r: vec4f) -> vec3f {
+  return ramp(colorT(i, p, v, r));
+}
+
+// Lit mode: how strongly particle i glows (emitted light = color * this).
+fn emissionOf(i: u32, p: vec4f, v: vec4f, r: vec4f) -> f32 {
+  if (P.emission <= 0.0) {
+    return 0.0;
+  }
+  var w = 1.0;
+  switch (u32(P.emissionMask)) {
+    case 1u: {
+      let th = P.emissionThreshold;
+      w = smoothstep(th, th + 0.2, colorT(i, p, v, r));
+    }
+    case 2u: {
+      // A share of the particles (fewer with a higher threshold) that twinkle.
+      let share = (1.0 - P.emissionThreshold) * (1.0 - P.emissionThreshold) * 0.4;
+      let twinkle = 0.6 + 0.4 * sin(F.time * 5.0 + rand2(i, 43u) * TAU);
+      w = select(0.0, twinkle, rand2(i, 41u) < share);
+    }
+    default: {}
+  }
+  return w * P.emission;
 }
 
 // ── Depth of field ─────────────────────────────────────────────────────────

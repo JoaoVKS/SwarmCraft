@@ -10,6 +10,7 @@ import type { GpuContext } from './device';
  *
  *   sim pass      init (on respawn) + N × simulate + trail record   [timestamps 0,1]
  *   Lit mode:     particle discs -> key light shadow map (render, optional)
+ *                 (GI / fog) particles -> voxel grid -> 3D texture + mips (compute)
  *                 particle discs (+ ground quad) -> G-buffer (render) [2,3]
  *                 screen-space shading -> hdrA (compute)             [4,5]
  *   Glow mode:    splat into u32 accumulation (compute)              [2,3]
@@ -28,7 +29,7 @@ import type { GpuContext } from './device';
  */
 
 const WORKGROUP = 256;
-const FRAME_BYTES = 400;
+const FRAME_BYTES = 432;
 const ENV_BYTES = 160;
 const BLOOM_MAX_LEVELS = 6;
 const TS_COUNT = 8;
@@ -122,6 +123,9 @@ interface Pipelines {
   presentAccum: GPURenderPipeline;
   fxaa: GPURenderPipeline;
   taa: GPURenderPipeline;
+  voxSplat: GPUComputePipeline;
+  voxResolve: GPUComputePipeline;
+  voxDown: GPUComputePipeline;
 }
 
 interface AccumGroups {
@@ -150,6 +154,10 @@ interface BindGroups {
   bloomFirst: [GPUBindGroup, GPUBindGroup];
   bloomDown: GPUBindGroup[]; // level i (>= 1)
   bloomUp: GPUBindGroup[]; // level i (< levels-1)
+  /** Voxel grid (null while it is not allocated). */
+  voxSplat: GPUBindGroup | null;
+  voxResolve: GPUBindGroup | null;
+  voxDown: GPUBindGroup[]; // mip i (>= 1)
 }
 
 export class Engine {
@@ -176,6 +184,7 @@ export class Engine {
 
   private readonly bgl: Record<
     | 'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom'
+    | 'voxSplat' | 'voxResolve' | 'voxDown'
     | 'composite' | 'pack' | 'presentAccum' | 'mesh' | 'anim' | 'fxaa' | 'taa',
     GPUBindGroupLayout
   >;
@@ -225,6 +234,13 @@ export class Engine {
   private readonly envBuf: GPUBuffer;
   private readonly envSampler: GPUSampler;
   private matcapTex: GPUTexture;
+  /** Voxel grid for GI and fog: atomic accumulation + 3D texture with mips. */
+  private voxAccum?: GPUBuffer;
+  private voxTex?: GPUTexture;
+  private voxRes = 0;
+  private voxOn = false;
+  private readonly voxDummy: GPUTexture;
+  private readonly voxSampler: GPUSampler;
   private accum?: GPUBuffer;
   /** Attachment views, made once per resize instead of every frame. */
   private views: {
@@ -338,6 +354,30 @@ export class Engine {
           { binding: 6, visibility: C, sampler: { type: 'filtering' } },
           uniform(7, C),
           { binding: 8, visibility: C, texture: { sampleType: 'float' } },
+          { binding: 9, visibility: C, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 10, visibility: C, sampler: { type: 'filtering' } },
+        ],
+      }),
+      voxSplat: d.createBindGroupLayout({
+        label: 'voxSplat',
+        entries: [
+          storage(0, C, 'storage'),
+          { binding: 1, visibility: C, texture: { sampleType: 'depth' } },
+          uniform(2, C),
+        ],
+      }),
+      voxResolve: d.createBindGroupLayout({
+        label: 'voxResolve',
+        entries: [
+          storage(0, C, 'storage'),
+          { binding: 3, visibility: C, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' } },
+        ],
+      }),
+      voxDown: d.createBindGroupLayout({
+        label: 'voxDown',
+        entries: [
+          { binding: 4, visibility: C, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 5, visibility: C, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' } },
         ],
       }),
       present: d.createBindGroupLayout({
@@ -430,6 +470,15 @@ export class Engine {
     this.envBuf = d.createBuffer({ label: 'env', size: ENV_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.envTex = d.createTexture({ label: 'env', size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     this.matcapTex = d.createTexture({ label: 'matcap', size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.voxDummy = d.createTexture({ label: 'voxDummy', size: [1, 1, 1], dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING });
+    this.voxSampler = d.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
+    });
 
     this.linearSampler = d.createSampler({
       magFilter: 'linear',
@@ -636,10 +685,20 @@ export class Engine {
         primitive: { topology: 'triangle-list' },
       });
 
+      const voxelModule = await moduleFor('voxel', src.voxel);
+      const voxelEntry = (entryPoint: string, bgl: GPUBindGroupLayout) =>
+        d.createComputePipelineAsync({ label: `voxel.${entryPoint}`, layout: layout(b.draw, bgl), compute: { module: voxelModule, entryPoint } });
+      const [voxSplat, voxResolve, voxDown] = await Promise.all([
+        voxelEntry('splat', b.voxSplat),
+        voxelEntry('resolve', b.voxResolve),
+        voxelEntry('downsample', b.voxDown),
+      ]);
+
       if (errors.length) return errors.join('\n');
       this.pipes = {
         init, bind, deform, deformSnap, simulate, shade, splat, resolve, lit, shadow, ground, present, bounds, packPos, packColor, packVel, packAge,
         bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum, fxaa, taa,
+        voxSplat, voxResolve, voxDown,
       };
       return null;
     } catch (e) {
@@ -885,8 +944,35 @@ export class Engine {
           { binding: 6, resource: this.envSampler },
           buf(7, this.envBuf),
           { binding: 8, resource: this.matcapTex.createView() },
+          { binding: 9, resource: (this.voxTex ?? this.voxDummy).createView() },
+          { binding: 10, resource: this.voxSampler },
         ],
       }),
+      voxSplat: this.voxAccum
+        ? d.createBindGroup({
+            layout: this.bgl.voxSplat,
+            entries: [buf(0, this.voxAccum), { binding: 1, resource: this.ensureShadowMap() }, buf(2, this.envBuf)],
+          })
+        : null,
+      voxResolve: this.voxAccum && this.voxTex
+        ? d.createBindGroup({
+            layout: this.bgl.voxResolve,
+            entries: [buf(0, this.voxAccum), { binding: 3, resource: this.voxTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }) }],
+          })
+        : null,
+      voxDown: this.voxTex
+        ? Array.from({ length: this.voxTex.mipLevelCount }, (_, i) =>
+            i === 0
+              ? null!
+              : d.createBindGroup({
+                  layout: this.bgl.voxDown,
+                  entries: [
+                    { binding: 4, resource: this.voxTex!.createView({ baseMipLevel: i - 1, mipLevelCount: 1 }) },
+                    { binding: 5, resource: this.voxTex!.createView({ baseMipLevel: i, mipLevelCount: 1 }) },
+                  ],
+                }),
+          )
+        : [],
       trailRW: d.createBindGroup({ layout: this.bgl.trailRW, entries: [buf(0, trails)] }),
       trailRO: d.createBindGroup({ layout: this.bgl.trailRO, entries: [buf(0, trails)] }),
       dof: d.createBindGroup({
@@ -968,6 +1054,38 @@ export class Engine {
     this.matcapTex.destroy();
     this.matcapTex = tex;
     this.groups = null;
+  }
+
+  /**
+   * Allocates (or frees) the voxel grid: needed in Lit mode with voxel GI or
+   * fog on, at the "Voxel resolution" setting. Returns whether it is in use.
+   */
+  private ensureVoxels(): boolean {
+    const reg = this.registry;
+    const want = reg.num('renderMode') === 0 && (reg.bool('gi') || reg.bool('fog'));
+    const res = want ? Math.max(16, Math.round(reg.num('giRes')) || 64) : 0;
+    if (res !== this.voxRes) {
+      this.voxAccum?.destroy();
+      this.voxTex?.destroy();
+      this.voxAccum = undefined;
+      this.voxTex = undefined;
+      if (res > 0) {
+        const d = this.device;
+        this.voxAccum = d.createBuffer({ label: 'voxAccum', size: res ** 3 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this.voxTex = d.createTexture({
+          label: 'voxels',
+          size: [res, res, res],
+          dimension: '3d',
+          mipLevelCount: Math.max(1, Math.floor(Math.log2(res)) - 1), // down to ~4³
+          format: 'rgba16float',
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        });
+      }
+      this.voxRes = res;
+      this.groups = null;
+    }
+    this.voxOn = res > 0;
+    return this.voxOn;
   }
 
   /** (Re)allocates the key light shadow map for the "Shadow map size" setting. */
@@ -1055,6 +1173,13 @@ export class Engine {
     f.set([depthRange, res, area, 0], 76);
     f.set(this.prevViewProj, 80);
     f.set([this.taaJitter[0], this.taaJitter[1], this.taaValid ? 0 : 1, reg.num('renderMode') === 0 ? 1 : 0], 96);
+    // Voxel grid: a cube a little larger than the shadow area, snapped to
+    // whole cells so panning the target doesn't make the lighting crawl.
+    const voxRes = this.voxRes || 64;
+    const edge = area * 2.3;
+    const cell = edge / voxRes;
+    f.set([...center.map((c) => Math.round(c / cell) * cell - edge / 2), edge], 100);
+    f.set([voxRes, this.voxTex?.mipLevelCount ?? 1, this.voxOn ? 1 : 0, 0], 104);
     this.device.queue.writeBuffer(this.frameBuf, 0, this.frameData);
   }
 
@@ -1291,6 +1416,7 @@ export class Engine {
     const views = this.views;
     this.ensureTrails();
     this.ensureShadowMap();
+    this.ensureVoxels();
     const groups = (this.groups ??= this.buildGroups());
     const reg = this.registry;
     const d = this.device;
@@ -1426,6 +1552,26 @@ export class Engine {
         shadow.setBindGroup(0, groups.draw);
         shadow.draw(6, this.count);
         shadow.end();
+      }
+      if (this.voxOn && groups.voxSplat && groups.voxResolve) {
+        // ── Voxel grid: particles (lit by the shadow map) -> cells -> mips ──
+        enc.clearBuffer(this.voxAccum!);
+        const vox = enc.beginComputePass({ label: 'voxels' });
+        vox.setBindGroup(0, groups.draw);
+        vox.setPipeline(pipes.voxSplat);
+        vox.setBindGroup(1, groups.voxSplat);
+        this.dispatchParticles(vox);
+        vox.setPipeline(pipes.voxResolve);
+        vox.setBindGroup(1, groups.voxResolve);
+        const n = Math.ceil(this.voxRes / 4);
+        vox.dispatchWorkgroups(n, n, n);
+        vox.setPipeline(pipes.voxDown);
+        for (let i = 1; i < groups.voxDown.length; i++) {
+          const m = Math.ceil(Math.max(1, this.voxRes >> i) / 4);
+          vox.setBindGroup(1, groups.voxDown[i]);
+          vox.dispatchWorkgroups(m, m, m);
+        }
+        vox.end();
       }
       const pass = enc.beginRenderPass({
         label: 'lit-gbuffer',

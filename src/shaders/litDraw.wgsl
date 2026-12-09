@@ -1,5 +1,6 @@
 // Lit mode, pass 1: draw every particle as a small camera-facing disc into a
 // G-buffer (albedo + linear view depth). Shading happens in shade.wgsl.
+// Albedo alpha = 1 + emission strength for particles, 0.5 for the ground.
 
 @group(0) @binding(2) var<storage, read> pos: array<vec4f>;
 @group(0) @binding(3) var<storage, read> vel: array<vec4f>;
@@ -11,6 +12,7 @@ struct VOut {
   @location(1) color: vec3f,
   @location(2) viewDepth: f32,
   @location(3) roundMask: f32,
+  @location(4) emission: f32,
 }
 
 @vertex
@@ -32,6 +34,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
   o.clip = vec4f(clip.xy + c * sizePx / F.resolution * clip.w, clip.zw);
   o.uv = c;
   o.color = particleColor(ii, p, vel[ii], rest[ii]);
+  o.emission = emissionOf(ii, p, vel[ii], rest[ii]);
   o.viewDepth = clip.w;
   o.roundMask = select(0.0, 1.0, sizePx >= 2.5);
   return o;
@@ -48,7 +51,8 @@ fn fs(v: VOut) -> FOut {
     discard;
   }
   var o: FOut;
-  o.albedo = vec4f(v.color, 1.0);
+  // alpha: 1 + emission marks particles (the ground writes 0.5).
+  o.albedo = vec4f(v.color, 1.0 + v.emission);
   o.depth = v.viewDepth;
   return o;
 }

@@ -127,7 +127,7 @@ export function createPanel(
   for (const def of registry.defs) {
     let folder = folders.get(def.folder);
     if (!folder) {
-      const open: string[] = [FOLDERS.SIM, FOLDERS.FORCES, FOLDERS.LOOK, FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GLOW];
+      const open: string[] = [FOLDERS.SIM, FOLDERS.FORCES, FOLDERS.LOOK, FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GI, FOLDERS.GLOW];
       folder = pane.addFolder({ title: def.folder, expanded: open.includes(def.folder) });
       folders.set(def.folder, folder);
     }
@@ -308,8 +308,20 @@ export function createPanel(
     shadowStrength: shadowsOn,
     shadowSoftness: shadowsOn,
     shadowBias: shadowsOn,
-    shadowArea: shadowsOn,
+    shadowArea: () => shadowsOn() || !!v.gi || !!v.fog,
     shadowRes: shadowsOn,
+    emissionMask: () => Number(v.emission) > 0,
+    emissionThreshold: () => Number(v.emission) > 0 && v.emissionMask !== 0,
+    giIntensity: () => !!v.gi,
+    giOcclusion: () => !!v.gi,
+    giReflections: () => !!v.gi && v.shadingModel === 1,
+    giDensity: () => !!v.gi || !!v.fog,
+    giRes: () => !!v.gi || !!v.fog,
+    fogDensity: () => !!v.fog,
+    fogColor: () => !!v.fog,
+    fogAnisotropy: () => !!v.fog,
+    fogSize: () => !!v.fog,
+    fogGlow: () => !!v.fog,
     groundHeight: groundOn,
     groundColor: () => v.groundMode === 2,
     groundShadow: () => v.groundMode === 1,
@@ -325,7 +337,7 @@ export function createPanel(
   function syncVisibility() {
     const lit = registry.num('renderMode') === 0;
     const glowFolder = folders.get(FOLDERS.GLOW);
-    for (const f of [FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS]) {
+    for (const f of [FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GI]) {
       const folder = folders.get(f);
       if (folder) folder.hidden = !lit;
     }
