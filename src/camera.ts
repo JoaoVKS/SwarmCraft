@@ -39,11 +39,28 @@ export class OrbitCamera {
   enabled = true;
 
   constructor(private readonly el: HTMLElement) {
-    let mode: 'orbit' | 'pan' | null = null;
+    let mode: 'orbit' | 'pan' | 'pinch' | null = null;
     let lx = 0;
     let ly = 0;
+    /** Touch points on the view: two fingers pinch to zoom and drag to pan. */
+    const touches = new Map<number, { x: number; y: number }>();
+    const pinch = () => {
+      const [a, b] = [...touches.values()];
+      return { d: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    };
+    let lastPinch = { d: 1, x: 0, y: 0 };
     el.addEventListener('pointerdown', (e) => {
       if (!this.enabled) return;
+      if (e.pointerType === 'touch') {
+        touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (touches.size === 2) {
+          mode = 'pinch';
+          lastPinch = pinch();
+          el.setPointerCapture(e.pointerId);
+          return;
+        }
+        if (touches.size > 2) return;
+      }
       mode = e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey) ? 'pan' : e.button === 0 ? 'orbit' : null;
       if (!mode) return;
       e.preventDefault();
@@ -52,7 +69,17 @@ export class OrbitCamera {
       el.setPointerCapture(e.pointerId);
     });
     el.addEventListener('pointermove', (e) => {
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (!mode || !this.enabled) return;
+      if (mode === 'pinch') {
+        if (touches.size < 2) return;
+        const p = pinch();
+        if (p.d > 0 && lastPinch.d > 0) this.distance = Math.max(0.1, Math.min(80, this.distance * (lastPinch.d / p.d)));
+        this.pan(p.x - lastPinch.x, p.y - lastPinch.y);
+        lastPinch = p;
+        return;
+      }
+      if (e.pointerType === 'touch' && touches.size > 1) return;
       const dx = e.clientX - lx;
       const dy = e.clientY - ly;
       lx = e.clientX;
@@ -63,7 +90,11 @@ export class OrbitCamera {
         this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch + dy * 0.006));
       }
     });
-    const stop = () => (mode = null);
+    const stop = (e: PointerEvent) => {
+      touches.delete(e.pointerId);
+      // Lifting one finger of a pinch ends the gesture (no jump into orbit).
+      if (mode !== 'pinch' || touches.size === 0) mode = touches.size ? mode : null;
+    };
     el.addEventListener('pointerup', stop);
     el.addEventListener('pointercancel', stop);
     el.addEventListener('contextmenu', (e) => e.preventDefault());

@@ -32,7 +32,20 @@ body {
   white-space: pre;
   background: rgba(0, 0, 0, 0.55);
   border-radius: 4px;
-  pointer-events: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+/* Folded stats: a small tab, click to unfold. */
+#stats.collapsed {
+  font-size: 0;
+  padding: 3px 6px;
+  opacity: 0.6;
+}
+
+#stats.collapsed::before {
+  content: '▸ stats';
+  font-size: 10px;
 }
 
 #panel {
@@ -46,6 +59,91 @@ body {
   --bld-vw: 150px;
   scrollbar-width: thin;
   scrollbar-color: #444 transparent;
+}
+
+/* Session actions under the preset selector (ui/panel.ts). */
+.sc-toolbar {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  padding: 2px 4px 6px;
+}
+
+.sc-toolbar button {
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 0;
+  color: var(--btn-fg, #ddd);
+  background: var(--btn-bg, #3a3c42);
+  border: 0;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.sc-toolbar button:hover {
+  background: var(--btn-bg-h, #45474e);
+}
+
+.sc-toolbar button:active {
+  background: var(--btn-bg-a, #50525a);
+}
+
+/* Keyboard shortcut legend (ui/shortcuts.ts). */
+#shortcuts {
+  position: fixed;
+  left: 8px;
+  bottom: 8px;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: #aaa;
+  background: rgba(0, 0, 0, 0.55);
+  border-radius: 4px;
+  user-select: none;
+}
+
+#shortcuts summary {
+  cursor: pointer;
+}
+
+#shortcuts dl {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 2px 10px;
+  margin: 6px 0 2px;
+}
+
+#shortcuts dt {
+  color: #eee;
+}
+
+#shortcuts dd {
+  margin: 0;
+}
+
+#flash {
+  position: fixed;
+  left: 50%;
+  top: 40%;
+  transform: translate(-50%, -50%);
+  padding: 6px 12px;
+  font-size: 12px;
+  background: rgba(0, 0, 0, 0.7);
+  border-radius: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s;
+}
+
+#flash.show {
+  opacity: 1;
+}
+
+/* H: hide everything but the viewport. */
+.ui-hidden #panel,
+.ui-hidden #stats,
+.ui-hidden #shortcuts,
+.ui-hidden .ne-root {
+  display: none !important;
 }
 
 #errors {
@@ -320,4 +418,59 @@ body {
   font-size: 11px;
   color: rgba(255, 255, 255, 0.75);
   white-space: nowrap;
+}
+
+/* ── Phones / narrow windows: viewport on top, sliders below. ── */
+@media (max-width: 760px) {
+  #view {
+    height: 45vh;
+    height: 45dvh;
+  }
+
+  #panel {
+    top: 45vh;
+    top: 45dvh;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    max-height: none;
+    --bld-vw: 55%;
+    border-top: 1px solid #2a2c33;
+    background: #1b1c21;
+    overscroll-behavior: contain;
+  }
+
+  #stats {
+    font-size: 9px;
+    padding: 3px 5px;
+  }
+
+  /* No keyboard on a phone. */
+  #shortcuts {
+    display: none;
+  }
+
+  #errors {
+    right: 8px;
+    bottom: auto;
+    top: 8px;
+    max-height: 30vh;
+  }
+
+  /* Folded panel: just its title bar, docked to the bottom; the view fills the rest. */
+  .panel-collapsed #panel {
+    top: auto;
+    overflow: hidden;
+  }
+
+  .panel-collapsed #view {
+    height: calc(100vh - 25px);
+    height: calc(100dvh - 25px);
+  }
+
+  .ui-hidden #view {
+    height: 100vh;
+    height: 100dvh;
+  }
 }

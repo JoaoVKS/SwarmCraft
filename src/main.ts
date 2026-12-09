@@ -15,7 +15,9 @@ import { ParamRegistry } from './params/registry';
 import { renderSequence, renderSettings } from './render/offline';
 import { devServerSink, directorySink, type OutputSink } from './render/sink';
 import { shaderSources } from './shaders/index';
+import { ParamHistory } from './ui/history';
 import { createPanel, type AudioPanel, type PanelHooks } from './ui/panel';
+import { installShortcuts } from './ui/shortcuts';
 
 const STORAGE_KEY = 'swarmcraft.params.v1';
 /** Key used before the rename; read once so saved settings carry over. */
@@ -28,6 +30,14 @@ const SILENT: AudioFeatures = { level: 0, bass: 0, mid: 0, treble: 0, beat: 0 };
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const statsEl = document.getElementById('stats')!;
+// Click the stats box to fold it to a small tab (and back); remembered.
+const STATS_KEY = 'swarmcraft.stats.collapsed';
+statsEl.classList.toggle('collapsed', localStorage.getItem(STATS_KEY) === '1');
+statsEl.title = 'Click to hide / show the stats';
+statsEl.addEventListener('click', () => {
+  const collapsed = statsEl.classList.toggle('collapsed');
+  localStorage.setItem(STATS_KEY, collapsed ? '1' : '0');
+});
 const errorsEl = document.getElementById('errors')!;
 const panelEl = document.getElementById('panel')!;
 
@@ -335,7 +345,10 @@ async function boot() {
       console.warn('[swarmcraft] could not save the session', e);
     }
   };
+  /** Set once the undo history exists (edits during startup are not undo steps). */
+  let onEdit = () => {};
   const scheduleSave = () => {
+    onEdit();
     clearTimeout(saveTimer);
     saveTimer = window.setTimeout(saveNow, 300);
   };
@@ -616,6 +629,43 @@ async function boot() {
     onSlotChange: () => scheduleSave(),
   };
   const panel = createPanel(document.getElementById('panel')!, registry, Object.keys(PRESETS), panelHooks, audioPanel);
+
+  // Undo covers the slider parameters (not the node graph or modulation slots).
+  const history = new ParamHistory(
+    () => registry.snapshot(),
+    (state) => applyValues(state, false),
+  );
+  onEdit = () => history.touch();
+  let flashTimer = 0;
+  /** Brief centred message (undo feedback, how to get the UI back). */
+  const flash = (text: string) => {
+    let el = document.getElementById('flash');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'flash';
+      document.body.append(el);
+    }
+    el.textContent = text;
+    el.classList.add('show');
+    clearTimeout(flashTimer);
+    flashTimer = window.setTimeout(() => el!.classList.remove('show'), 1200);
+  };
+  installShortcuts({
+    respawn: panelHooks.onRespawn,
+    undo() {
+      if (renderBusy('Undo')) return;
+      flash(history.undo() ? 'Undo' : 'Nothing to undo');
+    },
+    toggleUi() {
+      const hidden = document.body.classList.toggle('ui-hidden');
+      if (hidden) flash('UI hidden — press H to show it');
+    },
+    fullscreen() {
+      if (document.fullscreenElement) void document.exitFullscreen();
+      else void document.documentElement.requestFullscreen().catch(() => showError('Fullscreen was refused by the browser.'));
+    },
+    collapseAll: () => panel.collapseAll(),
+  });
 
   // The node editor reaches the same actions as the panel (nodes-only mode hides the panel).
   const editorActions: Record<string, () => void> = {
