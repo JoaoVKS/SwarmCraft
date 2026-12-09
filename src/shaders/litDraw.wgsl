@@ -17,10 +17,8 @@ struct VOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-  var corners = array<vec2f, 6>(
-    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
-    vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
-  );
+  // Triangle strip, 4 vertices per particle (fewer vertex shader runs than a 6-vertex list).
+  var corners = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
   var o: VOut;
   let p = pos[ii];
   let clip = F.viewProj * vec4f(p.xyz, 1.0);
@@ -68,15 +66,18 @@ struct SOut {
 
 @vertex
 fn vsShadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SOut {
-  var corners = array<vec2f, 6>(
-    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
-    vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
-  );
+  var corners = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
   var o: SOut;
-  let p = pos[ii].xyz;
+  let i = sampledParticle(ii, F.shadowStride);
+  if (i >= F.count) {
+    o.clip = vec4f(0.0, 0.0, 2.0, 1.0);
+    return o;
+  }
+  let p = pos[i].xyz;
   let camDepth = max((F.viewProj * vec4f(p, 1.0)).w, length(p - F.camPos) * 0.25);
   let pxSize = max(P.pointSize / 1080.0, 1.0 / F.resolution.y);
-  let radius = max(pxSize * camDepth / F.projScale.y, F.keyDir.w * 0.75);
+  // Fewer discs when sampled: grow them so they still cover the same area.
+  let radius = max(pxSize * camDepth / F.projScale.y, F.keyDir.w * 0.75) * sqrt(f32(F.shadowStride));
   let lc = F.lightViewProj * vec4f(p, 1.0);
   let c = corners[vi];
   o.clip = vec4f(lc.xy + c * radius / F.shadowInfo.z, lc.z, 1.0);

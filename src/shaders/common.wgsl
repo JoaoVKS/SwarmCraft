@@ -15,7 +15,7 @@ struct Frame {
   focus: f32,      // focus distance (view depth) for depth of field
   trailHead: u32,  // ring-buffer slot written this frame
   trailFill: u32,  // 1 = (re)initialise every trail slot
-  _pad: u32,
+  shadowStride: u32, // the shadow pass draws one particle in this many (see sampledParticle)
   // Lights (world space, toward the light; computed in Engine.writeFrame)
   lightViewProj: mat4x4f, // key light shadow map: world -> orthographic clip
   keyDir: vec4f,          // w = shadow map texel size (world units)
@@ -25,7 +25,7 @@ struct Frame {
   prevViewProj: mat4x4f,  // TAA: last frame's view-projection, without its jitter
   taa: vec4f,             // xy = this frame's jitter (pixels), z = 1: history invalid, w = 1: depth valid (Lit)
   voxelBox: vec4f,        // voxel grid (GI / fog): xyz = min corner (world), w = edge length
-  voxelInfo: vec4f,       // x = resolution, y = mip count, z = 1: grid built this frame
+  voxelInfo: vec4f,       // x = resolution, y = mip count, z = 1: grid built this frame, w = splat stride
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -39,6 +39,16 @@ const IMMORTAL: f32 = 1e9;
 // 1D particle index from a (possibly 2D) dispatch of 256-wide workgroups.
 fn particleIndex(gid: vec3u, nwg: vec3u) -> u32 {
   return gid.x + gid.y * nwg.x * 256u;
+}
+
+// One random particle out of each group of `stride` (passes that only need a
+// sample of a dense swarm: shadow map, voxel grid). Random within the group so
+// grid-like spawns don't lose whole rows.
+fn sampledParticle(k: u32, stride: u32) -> u32 {
+  if (stride <= 1u) {
+    return k;
+  }
+  return k * stride + pcg(k ^ 0x9e3779b9u) % stride;
 }
 
 // ── Hashing ────────────────────────────────────────────────────────────────

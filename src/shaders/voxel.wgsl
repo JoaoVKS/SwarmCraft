@@ -57,7 +57,8 @@ fn keyVisibility(wp: vec3f) -> f32 {
 
 @compute @workgroup_size(256)
 fn splat(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-  let i = particleIndex(gid, nwg);
+  let stride = u32(F.voxelInfo.w);
+  let i = sampledParticle(particleIndex(gid, nwg), stride);
   if (i >= F.count) {
     return;
   }
@@ -86,6 +87,7 @@ fn splat(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg
 
   let c = vec3u(g);
   let idx = ((c.z * res + c.y) * res + c.x) * 4u;
+  // Each sampled particle stands for `stride` of them.
   let q = vec3u(radiance * VOX_SCALE + 0.5);
   atomicAdd(&vox[idx], q.r);
   atomicAdd(&vox[idx + 1u], q.g);
@@ -107,7 +109,7 @@ fn resolve(@builtin(global_invocation_id) gid: vec3u) {
     let color = sum / (VOX_SCALE * n);
     // More particles in a cell = more of it blocked. Scaled by the cell size
     // so the look holds across grid resolutions.
-    let a = 1.0 - exp(-n * P.giDensity * 0.1 * (64.0 / f32(res)));
+    let a = 1.0 - exp(-n * F.voxelInfo.w * P.giDensity * 0.1 * (64.0 / f32(res)));
     out = vec4f(color * a, a);
   }
   textureStore(voxOut, gid, out);

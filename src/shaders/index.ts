@@ -19,6 +19,7 @@ import composite from './composite.wgsl?raw';
 import fxaa from './fxaa.wgsl?raw';
 import taa from './taa.wgsl?raw';
 import voxel from './voxel.wgsl?raw';
+import pointRaster from './pointRaster.wgsl?raw';
 
 export interface ShaderSources {
   common: string;
@@ -40,6 +41,7 @@ export interface ShaderSources {
   fxaa: string;
   taa: string;
   voxel: string;
+  pointRaster: string;
 }
 
 export const shaderSources: ShaderSources = {
@@ -62,4 +64,5 @@ export const shaderSources: ShaderSources = {
   fxaa,
   taa,
   voxel,
+  pointRaster,
 };

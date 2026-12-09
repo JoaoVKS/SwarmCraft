@@ -23,6 +23,9 @@
 @group(1) @binding(8) var matcapTex: texture_2d<f32>;
 @group(1) @binding(9) var voxTex: texture_3d<f32>;
 @group(1) @binding(10) var voxSamp: sampler;
+// Fog at half resolution: written by fogHalf, read back (upsampled) by main.
+@group(1) @binding(11) var fogOut: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(12) var fogTex: texture_2d<f32>;
 
 /** Environment (gpu/environment.ts): SH radiance coefficients + x = loaded, y = mip count. */
 struct EnvInfo {
@@ -335,28 +338,30 @@ fn fogShadow(wp: vec3f) -> f32 {
   return textureSampleCompareLevel(shadowMap, shadowCmp, uv, lc.z - F.keyDir.w / F.shadowInfo.x);
 }
 
+fn fogOn() -> bool {
+  return P.fog > 0.5 && P.fogDensity > 0.0;
+}
+
 /**
  * Fog between the camera and the surface at distance `tMax` along world
  * direction `dir`, inside a sphere around the orbit target that fades at
- * its edge. Returns the color seen through it.
+ * its edge: rgb = light scattered toward the camera, a = transmittance.
+ * `px` seeds the per-pixel noise.
  */
-fn applyFog(col: vec3f, dir: vec3f, tMax: f32, px: vec2i) -> vec3f {
-  if (P.fog < 0.5 || P.fogDensity <= 0.0) {
-    return col;
-  }
+fn fogIntegrate(dir: vec3f, tMax: f32, px: vec2i) -> vec4f {
   let center = F.voxelBox.xyz + F.voxelBox.w * 0.5;
   let radius = F.shadowInfo.z * P.fogSize;
   let oc = F.camPos - center;
   let bq = dot(oc, dir);
   let disc = bq * bq - (dot(oc, oc) - radius * radius);
   if (disc <= 0.0) {
-    return col;
+    return vec4f(0.0, 0.0, 0.0, 1.0);
   }
   let h = sqrt(disc);
   let t0 = max(-bq - h, 0.0);
   let t1 = min(-bq + h, tMax);
   if (t1 <= t0) {
-    return col;
+    return vec4f(0.0, 0.0, 0.0, 1.0);
   }
   // Interleaved gradient noise; it moves every frame under TAA, which averages it.
   var noise = fract(52.9829189 * fract(dot(vec2f(px), vec2f(0.06711056, 0.00583715))));
@@ -394,15 +399,66 @@ fn applyFog(col: vec3f, dir: vec3f, tMax: f32, px: vec2i) -> vec3f {
     light += trans * (1.0 - stepT) * inscatter * tint;
     trans *= stepT;
   }
-  return col * trans + light;
+  return vec4f(light, trans);
+}
+
+/** World direction and distance to the surface (view depth d, 0 = background) for pixel `px`. */
+fn fogRay(px: vec2i, d: f32) -> vec4f {
+  let ray = viewPos(px, 1.0); // view depth 1 along this pixel
+  let dir = transpose(viewRot()) * normalize(ray);
+  return vec4f(dir, select(1e9, d * length(ray), d > 0.0));
+}
+
+/** Fog pass, half resolution: one ray per 2×2 block, through its top-left pixel. */
+@compute @workgroup_size(8, 8)
+fn fogHalf(@builtin(global_invocation_id) gid: vec3u) {
+  let hp = vec2i(gid.xy);
+  if (any(hp >= vec2i(textureDimensions(fogOut)))) {
+    return;
+  }
+  let px = min(hp * 2, vec2i(F.resolution) - 1);
+  let r = fogRay(px, loadDepth(px));
+  textureStore(fogOut, hp, fogIntegrate(r.xyz, r.w, hp));
+}
+
+/**
+ * Half-resolution fog at full-resolution pixel `px` (view depth d): the four
+ * nearest half-res rays, weighted bilinearly and only where they hit a
+ * surface at a similar depth. At silhouettes, where none match, the ray is
+ * marched here at full resolution.
+ */
+fn fogAt(px: vec2i, d: f32) -> vec4f {
+  let dims = vec2i(textureDimensions(fogTex));
+  let h = px / 2;
+  let o = select(vec2i(-1), vec2i(1), (px & vec2i(1)) == vec2i(1));
+  var sum = vec4f(0.0);
+  var wsum = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let step = vec2i(k & 1, k >> 1);
+    let hq = clamp(h + o * step, vec2i(0), dims - 1);
+    let w = select(1.0, 3.0, step.x == 0) * select(1.0, 3.0, step.y == 0);
+    let dq = loadDepth(min(hq * 2, vec2i(F.resolution) - 1));
+    let same = (d <= 0.0 && dq <= 0.0) || (d > 0.0 && dq > 0.0 && abs(dq - d) < 0.04 * d);
+    if (same) {
+      sum += textureLoad(fogTex, hq, 0) * w;
+      wsum += w;
+    }
+  }
+  if (wsum > 0.0) {
+    return sum / wsum;
+  }
+  let r = fogRay(px, d);
+  return fogIntegrate(r.xyz, r.w, px);
 }
 
 /** Writes the final color of pixel `px` (surface at view depth d, 0 = background) with fog. */
 fn finish(px: vec2i, col: vec3f, d: f32) {
-  let ray = viewPos(px, 1.0); // view depth 1 along this pixel
-  let dir = transpose(viewRot()) * normalize(ray);
-  let tMax = select(1e9, d * length(ray), d > 0.0);
-  textureStore(hdrOut, px, vec4f(applyFog(col, dir, tMax, px), 1.0));
+  var c = col;
+  if (fogOn()) {
+    let fog = fogAt(px, d);
+    c = col * fog.a + fog.rgb;
+  }
+  textureStore(hdrOut, px, vec4f(c, 1.0));
 }
 
 /** Background seen through pixel `px`: the environment, or the flat background color. */
