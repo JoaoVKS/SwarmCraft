@@ -26,6 +26,8 @@ struct Frame {
   taa: vec4f,             // xy = this frame's jitter (pixels), z = 1: history invalid, w = 1: depth valid (Lit)
   voxelBox: vec4f,        // voxel grid (GI / fog): xyz = min corner (world), w = edge length
   voxelInfo: vec4f,       // x = resolution, y = mip count, z = 1: grid built this frame, w = splat stride
+  densBox: vec4f,         // neighbour density grid: xyz = min corner (world), w = edge length
+  densInfo: vec4f,        // x = resolution, y = splat stride, z = particles per cell at density 1, w = 1: on
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -97,11 +99,93 @@ fn colorT(i: u32, p: vec4f, v: vec4f, r: vec4f) -> f32 {
 }
 
 fn particleColor(i: u32, p: vec4f, v: vec4f, r: vec4f) -> vec3f {
+  if (fireOn()) {
+    return fireRamp(heatOf(i, p));
+  }
   return ramp(colorT(i, p, v, r));
+}
+
+// ── Fire & smoke ───────────────────────────────────────────────────────────
+// A particle is born hot (heat 1) and cools with age; each one burns a
+// little longer or shorter than "Burn time". Below SMOKE_HEAT it is smoke.
+const SMOKE_HEAT: f32 = 0.15;
+
+fn fireOn() -> bool {
+  return P.fireColors > 0.5;
+}
+
+fn heatOf(i: u32, p: vec4f) -> f32 {
+  var burn = max(P.fireBurnTime, 0.01) * (0.6 + 0.8 * rand2(i, 59u));
+  if (P.fireFlicker > 0.0) {
+    // Burn time varies across the fire and over time: where it is long, a
+    // tongue licks up higher; the pattern shifts, so the flames flicker.
+    let n = snoiseGrad(vec3f(p.x * 1.7, p.z * 1.7, F.time * 1.8)).w;
+    burn *= max(1.0 + P.fireFlicker * n, 0.15);
+  }
+  return exp(-p.w / burn);
+}
+
+/** Flame colors by heat (linear): pale yellow core, yellow, orange, deep red, then smoke. */
+fn fireRamp(h: f32) -> vec3f {
+  let smoke = srgbToLinear(P.smokeColor);
+  let ember = vec3f(0.3, 0.03, 0.0);
+  let red = vec3f(1.0, 0.16, 0.01);
+  let orange = vec3f(1.0, 0.42, 0.05);
+  let yellow = vec3f(1.0, 0.72, 0.22);
+  let core = vec3f(1.0, 0.88, 0.62);
+  if (h < SMOKE_HEAT) {
+    return smoke;
+  }
+  if (h < 0.28) {
+    return mix(smoke, ember, (h - SMOKE_HEAT) / (0.28 - SMOKE_HEAT));
+  }
+  if (h < 0.42) {
+    return mix(ember, red, (h - 0.28) / 0.14);
+  }
+  if (h < 0.6) {
+    return mix(red, orange, (h - 0.42) / 0.18);
+  }
+  if (h < 0.8) {
+    return mix(orange, yellow, (h - 0.6) / 0.2);
+  }
+  return mix(yellow, core, (h - 0.8) / 0.2);
+}
+
+/**
+ * How much a burning particle glows (0..1): fades in over its first moments
+ * (so the source reads as fuel, not a white-hot disc) and out toward smoke.
+ */
+fn flameGlow(h: f32, age: f32) -> f32 {
+  return smoothstep(SMOKE_HEAT, 0.4, h) * smoothstep(0.0, 0.35 * max(P.fireBurnTime, 0.05), age);
+}
+
+/**
+ * Lit mode with Fire colors: particles still burning are drawn as additive
+ * flame sprites (flameDraw.wgsl), not as lit discs, and cast no shadow.
+ */
+fn flameHidden(i: u32, p: vec4f) -> bool {
+  return fireOn() && heatOf(i, p) >= SMOKE_HEAT;
+}
+
+/**
+ * Lit mode with "Smoke volume": smoke particles inside the voxel grid are
+ * drawn only into it (the volume), not as discs. Needs the grid built this frame.
+ */
+fn smokeHidden(i: u32, p: vec4f) -> bool {
+  if (!fireOn() || P.smokeVolume <= 0.0 || F.voxelInfo.z < 0.5 || heatOf(i, p) >= SMOKE_HEAT) {
+    return false;
+  }
+  // Outside the grid the volume can't show it: keep the particle.
+  let uvw = (p.xyz - F.voxelBox.xyz) / F.voxelBox.w;
+  return all(uvw > vec3f(0.0)) && all(uvw < vec3f(1.0));
 }
 
 // Lit mode: how strongly particle i glows (emitted light = color * this).
 fn emissionOf(i: u32, p: vec4f, v: vec4f, r: vec4f) -> f32 {
+  if (fireOn()) {
+    let h = heatOf(i, p);
+    return P.fireBrightness * flameGlow(h, p.w) * h;
+  }
   if (P.emission <= 0.0) {
     return 0.0;
   }
@@ -160,7 +244,7 @@ fn octDecode(packed: u32) -> vec3f {
 
 // Built-in shapes: outward from the centre (up for the plane).
 fn restNormal(r: vec3f) -> vec3f {
-  if (u32(P.spawnShape) == 3u) {
+  if (u32(P.spawnShape) == 3u || u32(P.spawnShape) == 7u) {
     return vec3f(0.0, 1.0, 0.0);
   }
   let l = length(r);

@@ -30,7 +30,7 @@ fn footprint(i: u32) -> Footprint {
   var f: Footprint;
   f.ok = false;
   let clip = F.viewProj * vec4f(pos[i].xyz, 1.0);
-  if (clip.w < 0.05 || clip.z > clip.w) {
+  if (clip.w < 0.05 || clip.z > clip.w || smokeHidden(i, pos[i]) || flameHidden(i, pos[i])) {
     return f;
   }
   let sizePx = max(P.pointSize * F.resolution.y / 1080.0, 1.0);

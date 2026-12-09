@@ -342,6 +342,67 @@ fn fogOn() -> bool {
   return P.fog > 0.5 && P.fogDensity > 0.0;
 }
 
+/** Particles rendered as a volume (smoke) through the voxel grid. */
+fn smokeOn() -> bool {
+  return P.smokeVolume > 0.0 && voxelsOn();
+}
+
+/** Fog and/or the smoke volume: what the half-resolution volume pass computes. */
+fn volumeOn() -> bool {
+  return fogOn() || smokeOn();
+}
+
+/** Per-pixel ray offset in [0, 1): interleaved gradient noise, moving every frame under TAA. */
+fn rayNoise(px: vec2i) -> f32 {
+  var noise = fract(52.9829189 * fract(dot(vec2f(px), vec2f(0.06711056, 0.00583715))));
+  if (F.taa.x != 0.0 || F.taa.y != 0.0) {
+    noise = fract(noise + f32(F.frame % 64u) * 0.618034);
+  }
+  return noise;
+}
+
+const SMOKE_STEPS: u32 = 48u;
+
+/**
+ * Smoke volume: the voxel grid read as a participating medium. A cell's
+ * opacity becomes extinction, its color (the particles' lit color plus
+ * their emission) the light it sends toward the camera, so smoke is lit by
+ * the key light (with shadows) and by the flames inside it.
+ */
+fn smokeIntegrate(dir: vec3f, tMax: f32, noise: f32) -> vec4f {
+  let bmin = F.voxelBox.xyz;
+  let bmax = bmin + vec3f(F.voxelBox.w);
+  let inv = 1.0 / select(dir, vec3f(1e-6), abs(dir) < vec3f(1e-6));
+  let ta = (bmin - F.camPos) * inv;
+  let tb = (bmax - F.camPos) * inv;
+  let t0 = max(max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z)), 0.0);
+  let t1 = min(min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z)), tMax);
+  if (t1 <= t0) {
+    return vec4f(0.0, 0.0, 0.0, 1.0);
+  }
+  let lod = clamp(P.smokeSoftness, 0.0, F.voxelInfo.y - 1.0);
+  let cell = F.voxelBox.w / F.voxelInfo.x * exp2(lod);
+  let dt = (t1 - t0) / f32(SMOKE_STEPS);
+  var trans = 1.0;
+  var light = vec3f(0.0);
+  for (var k = 0u; k < SMOKE_STEPS; k++) {
+    let p = F.camPos + dir * (t0 + (f32(k) + noise) * dt);
+    let s = textureSampleLevel(voxTex, voxSamp, (p - bmin) / F.voxelBox.w, lod);
+    if (s.a <= 0.002) {
+      continue;
+    }
+    // Opacity across one cell -> extinction per world unit.
+    let sigma = -log(max(1.0 - s.a, 1e-3)) / cell * P.smokeVolume;
+    let stepT = exp(-sigma * dt);
+    light += trans * (1.0 - stepT) * (s.rgb / s.a);
+    trans *= stepT;
+    if (trans < 0.01) {
+      break;
+    }
+  }
+  return vec4f(light, trans);
+}
+
 /**
  * Fog between the camera and the surface at distance `tMax` along world
  * direction `dir`, inside a sphere around the orbit target that fades at
@@ -349,6 +410,20 @@ fn fogOn() -> bool {
  * `px` seeds the per-pixel noise.
  */
 fn fogIntegrate(dir: vec3f, tMax: f32, px: vec2i) -> vec4f {
+  let noise = rayNoise(px);
+  var fog = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (fogOn()) {
+    fog = fogOnly(dir, tMax, noise);
+  }
+  if (!smokeOn()) {
+    return fog;
+  }
+  // Smoke counted behind the fog (they rarely overlap much).
+  let smoke = smokeIntegrate(dir, tMax, noise);
+  return vec4f(smoke.rgb * fog.a + fog.rgb, smoke.a * fog.a);
+}
+
+fn fogOnly(dir: vec3f, tMax: f32, noise: f32) -> vec4f {
   let center = F.voxelBox.xyz + F.voxelBox.w * 0.5;
   let radius = F.shadowInfo.z * P.fogSize;
   let oc = F.camPos - center;
@@ -362,11 +437,6 @@ fn fogIntegrate(dir: vec3f, tMax: f32, px: vec2i) -> vec4f {
   let t1 = min(-bq + h, tMax);
   if (t1 <= t0) {
     return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  // Interleaved gradient noise; it moves every frame under TAA, which averages it.
-  var noise = fract(52.9829189 * fract(dot(vec2f(px), vec2f(0.06711056, 0.00583715))));
-  if (F.taa.x != 0.0 || F.taa.y != 0.0) {
-    noise = fract(noise + f32(F.frame % 64u) * 0.618034);
   }
   let dt = (t1 - t0) / f32(FOG_STEPS);
   let keyC = srgbToLinear(P.lightColor) * P.lightIntensity * phaseHG(dot(dir, F.keyDir.xyz), P.fogAnisotropy);
@@ -454,7 +524,7 @@ fn fogAt(px: vec2i, d: f32) -> vec4f {
 /** Writes the final color of pixel `px` (surface at view depth d, 0 = background) with fog. */
 fn finish(px: vec2i, col: vec3f, d: f32) {
   var c = col;
-  if (fogOn()) {
+  if (volumeOn()) {
     let fog = fogAt(px, d);
     c = col * fog.a + fog.rgb;
   }
@@ -468,6 +538,22 @@ fn background(px: vec2i) -> vec3f {
     return envRadiance(dir, P.envBlur * (E.info.y - 1.0)) * P.envIntensity;
   }
   return srgbToLinear(P.background);
+}
+
+/**
+ * Direction a view ray leaves a ball of index `ior` that it enters at normal
+ * `n` (view space): refracted in, across the chord, refracted out. This is
+ * what turns the world upside down inside a water drop.
+ */
+fn refractThroughBall(d: vec3f, n: vec3f, ior: f32) -> vec3f {
+  let t1 = refract(d, n, 1.0 / ior);
+  // Exit point normal of a sphere: the chord from the entry point along t1.
+  let n2 = n - 2.0 * dot(n, t1) * t1;
+  let t2 = refract(t1, -n2, ior);
+  if (dot(t2, t2) < 1e-6) {
+    return reflect(t1, -n2); // total internal reflection
+  }
+  return t2;
 }
 
 @compute @workgroup_size(8, 8)
@@ -632,11 +718,26 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       reflection = reflection * (1.0 - cone.a) + cone.rgb * P.giIntensity;
     }
     reflection *= envBrdf(F0, rough, nv);
-    lit = kd * (ambient * ao + diffuse * mix(1.0, ao, 0.5))
+    var body = kd * (ambient * ao + diffuse * mix(1.0, ao, 0.5)) + kd * sss * ao;
+    if (P.transmission > 0.0) {
+      // Glass / water: the background seen through the particle, shifted by
+      // the refracted ray and tinted by the color, where it isn't reflected.
+      let fresnel = F0 + (1.0 - F0) * pow(1.0 - nv, 5.0);
+      let exitDir = refractThroughBall(-V, n, max(P.ior, 1.0));
+      var behind: vec3f;
+      if (envOn && P.envBackground > 0.5) {
+        behind = envRadiance(transpose(R) * exitDir, P.envBlur * (E.info.y - 1.0)) * P.envIntensity;
+      } else {
+        let shift = vec2f(exitDir.x, -exitDir.y) * 60.0 * scale;
+        behind = background(px + vec2i(round(shift)));
+      }
+      let through = behind * mix(vec3f(1.0), albedo, 0.85) * (1.0 - fresnel);
+      body = mix(body, through, P.transmission);
+    }
+    lit = body
         + spec * ao
         + reflection * ao
         + albedo * rim
-        + kd * sss * ao
         + emitted;
   } else {
     // Highlights scaled so the default key light (1.8) keeps its historical strength.

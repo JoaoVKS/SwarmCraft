@@ -9,6 +9,8 @@ import type { ParamDef } from './registry';
 
 const SIM = 'Simulation';
 const FORCES = 'Forces';
+const INTERACT = 'Interaction (neighbours)';
+const FIRE = 'Fire & smoke';
 const STRUCT = 'Structure (rest shape)';
 const LOOK = 'Look';
 const LIT = 'Lit shading';
@@ -17,6 +19,7 @@ const SHADOWS = 'Shadows & ground';
 const ENV = 'Environment (HDRI)';
 const GI = 'GI & fog';
 const GLOW = 'Glow';
+const LIQUID = 'Droplets & liquid';
 
 export const SPAWN_SHAPES = {
   'Sphere surface': 0,
@@ -26,6 +29,7 @@ export const SPAWN_SHAPES = {
   'Ball volume': 4,
   'Mesh surface (loaded file)': 5,
   'Mesh vertices (loaded file)': 6,
+  'Disc (fire base)': 7,
 };
 
 export const RENDER_MODES = { Lit: 0, Glow: 1 };
@@ -58,7 +62,7 @@ const TRAILS = 'Trails';
 
 export const PARAM_DEFS: ParamDef[] = [
   // ── Simulation ────────────────────────────────────────────────────────────
-  { key: 'count', label: 'Particles (M)', folder: SIM, kind: 'float', default: 3, min: 0.01, max: 40, step: 0.01, cpu: true, respawn: true },
+  { key: 'count', label: 'Particles (M)', folder: SIM, kind: 'float', default: 3, min: 0.001, max: 40, step: 0.001, cpu: true, respawn: true },
   { key: 'spawnShape', label: 'Spawn shape', folder: SIM, kind: 'enum', default: 1, options: SPAWN_SHAPES, respawn: true },
   { key: 'shells', label: 'Shells', folder: SIM, kind: 'int', default: 2, min: 1, max: 16, step: 1, respawn: true },
   { key: 'meshUpAxis', label: 'Mesh up axis', folder: SIM, kind: 'enum', default: 0, options: { 'Y up': 0, 'Z up': 1 }, respawn: true },
@@ -88,6 +92,25 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'containStrength', label: 'Contain strength', folder: FORCES, kind: 'float', default: 4, min: 0, max: 30, step: 0.1 },
   { key: 'drag', label: 'Drag', folder: FORCES, kind: 'float', default: 6, min: 0, max: 20, step: 0.01 },
   { key: 'maxSpeed', label: 'Max speed', folder: FORCES, kind: 'float', default: 4, min: 0.05, max: 20, step: 0.01 },
+
+  // ── Interaction: particles feel each other through a density grid (density.wgsl) ──
+  { key: 'interactCohesion', label: 'Clumping', folder: INTERACT, kind: 'float', default: 0, min: 0, max: 20, step: 0.01 },
+  { key: 'interactSeparation', label: 'Separation', folder: INTERACT, kind: 'float', default: 0, min: 0, max: 20, step: 0.01 },
+  { key: 'interactTarget', label: 'Target density', folder: INTERACT, kind: 'float', default: 3, min: 0.1, max: 30, step: 0.01 },
+  { key: 'interactRange', label: 'Range', folder: INTERACT, kind: 'float', default: 0.06, min: 0.02, max: 0.4, step: 0.001, cpu: true },
+
+  // ── Fire & smoke: heat from age (common.wgsl heatOf), buoyancy, flame colors, smoke volume ──
+  { key: 'fireColors', label: 'Fire colors', folder: FIRE, kind: 'bool', default: false },
+  { key: 'fireBurnTime', label: 'Burn time (s)', folder: FIRE, kind: 'float', default: 0.7, min: 0.05, max: 5, step: 0.01 },
+  { key: 'fireBuoyancy', label: 'Buoyancy', folder: FIRE, kind: 'float', default: 0, min: -5, max: 20, step: 0.01 },
+  { key: 'fireFlicker', label: 'Flicker', folder: FIRE, kind: 'float', default: 0.6, min: 0, max: 1.5, step: 0.01 },
+  { key: 'fireTaper', label: 'Flame taper', folder: FIRE, kind: 'float', default: 0, min: 0, max: 10, step: 0.01 },
+  { key: 'flameSize', label: 'Flame sprite size', folder: FIRE, kind: 'float', default: 8, min: 1, max: 40, step: 0.1 },
+  { key: 'smokeRise', label: 'Smoke rise', folder: FIRE, kind: 'float', default: 0.3, min: 0, max: 1, step: 0.01 },
+  { key: 'fireBrightness', label: 'Flame brightness', folder: FIRE, kind: 'float', default: 8, min: 0, max: 40, step: 0.1 },
+  { key: 'smokeColor', label: 'Smoke color', folder: FIRE, kind: 'color', default: { r: 0.1, g: 0.1, b: 0.11 } },
+  { key: 'smokeVolume', label: 'Smoke volume', folder: FIRE, kind: 'float', default: 0, min: 0, max: 10, step: 0.01 },
+  { key: 'smokeSoftness', label: 'Volume softness', folder: FIRE, kind: 'float', default: 1, min: 0, max: 3, step: 0.01 },
 
   // ── Structure: spring back to (optionally displaced) spawn position ──────
   { key: 'restStrength', label: 'Rest spring', folder: STRUCT, kind: 'float', default: 25, min: 0, max: 80, step: 0.1 },
@@ -120,7 +143,7 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'contrast', label: 'Contrast', folder: LOOK, kind: 'float', default: 1.05, min: 0.4, max: 2.5, step: 0.01 },
 
   // ── Lit shading (surface) ────────────────────────────────────────────────
-  { key: 'pointSize', label: 'Point size (px@1080)', folder: LIT, kind: 'float', default: 2.2, min: 0.5, max: 12, step: 0.05 },
+  { key: 'pointSize', label: 'Point size (px@1080)', folder: LIT, kind: 'float', default: 2.2, min: 0.5, max: 40, step: 0.05 },
   { key: 'shadingModel', label: 'Shading model', folder: LIT, kind: 'enum', default: 0, options: { Classic: 0, PBR: 1, Matcap: 2 } },
   { key: 'roughness', label: 'Roughness', folder: LIT, kind: 'float', default: 0.45, min: 0.03, max: 1, step: 0.01 },
   { key: 'metallic', label: 'Metallic', folder: LIT, kind: 'float', default: 0, min: 0, max: 1, step: 0.01 },
@@ -140,6 +163,12 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'emission', label: 'Emission', folder: LIT, kind: 'float', default: 0, min: 0, max: 20, step: 0.05 },
   { key: 'emissionMask', label: 'Emitting particles', folder: LIT, kind: 'enum', default: 0, options: EMISSION_MASKS },
   { key: 'emissionThreshold', label: 'Emission threshold', folder: LIT, kind: 'float', default: 0.6, min: 0, max: 1, step: 0.01 },
+
+  // ── Droplets & liquid: sphere impostors, screen-space fluid, transparency ──
+  { key: 'droplets', label: 'Sphere droplets', folder: LIQUID, kind: 'bool', default: false },
+  { key: 'liquidSmoothing', label: 'Liquid smoothing (px)', folder: LIQUID, kind: 'float', default: 0, min: 0, max: 32, step: 0.5 },
+  { key: 'transmission', label: 'Transparency', folder: LIQUID, kind: 'float', default: 0, min: 0, max: 1, step: 0.01 },
+  { key: 'ior', label: 'Refraction (IOR)', folder: LIQUID, kind: 'float', default: 1.33, min: 1, max: 2.4, step: 0.01 },
 
   // ── Lights (directions are turned into vectors on the CPU, see Engine.writeFrame) ──
   { key: 'lightsFollowCamera', label: 'Lights follow camera', folder: LIGHTS, kind: 'bool', default: false, cpu: true },
@@ -246,4 +275,4 @@ export const PARAM_DEFS: ParamDef[] = [
   { key: 'cacheAgeLayer', label: 'Cache: age + layer', folder: RENDER, kind: 'bool', default: false, cpu: true },
 ];
 
-export const FOLDERS = { SIM, FORCES, STRUCT, LOOK, LIT, LIGHTS, ENV, SHADOWS, GI, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };
+export const FOLDERS = { LIQUID, SIM, FORCES, INTERACT, FIRE, STRUCT, LOOK, LIT, LIGHTS, ENV, SHADOWS, GI, GLOW, BLOOM, DOF, TRAILS, AUDIO, RENDER };

@@ -4,6 +4,57 @@
 @group(0) @binding(3) var<storage, read_write> vel: array<vec4f>;  // xyz, life
 @group(0) @binding(4) var<storage, read_write> rest: array<vec4f>; // xyz, layer
 @group(0) @binding(5) var<storage, read_write> restNrm: array<u32>; // packed surface normal, 0 = none
+@group(1) @binding(0) var<storage, read> dens: array<f32>;           // neighbour density (density.wgsl)
+
+fn densAt(c: vec3i, res: i32) -> f32 {
+  let k = clamp(c, vec3i(0), vec3i(res - 1));
+  return dens[u32((k.z * res + k.y) * res + k.x)];
+}
+
+/** Density (w) and its gradient (xyz, per world unit), trilinear between cell centres. */
+fn densitySample(x: vec3f) -> vec4f {
+  let res = i32(F.densInfo.x);
+  let g = (x - F.densBox.xyz) / F.densBox.w * f32(res) - 0.5;
+  let b = vec3i(floor(g));
+  let f = g - floor(g);
+  let c000 = densAt(b, res);
+  let c100 = densAt(b + vec3i(1, 0, 0), res);
+  let c010 = densAt(b + vec3i(0, 1, 0), res);
+  let c110 = densAt(b + vec3i(1, 1, 0), res);
+  let c001 = densAt(b + vec3i(0, 0, 1), res);
+  let c101 = densAt(b + vec3i(1, 0, 1), res);
+  let c011 = densAt(b + vec3i(0, 1, 1), res);
+  let c111 = densAt(b + vec3i(1, 1, 1), res);
+  // Edges along x, then the faces they span.
+  let x00 = mix(c000, c100, f.x);
+  let x10 = mix(c010, c110, f.x);
+  let x01 = mix(c001, c101, f.x);
+  let x11 = mix(c011, c111, f.x);
+  let y0 = mix(x00, x10, f.y);
+  let y1 = mix(x01, x11, f.y);
+  let d = mix(y0, y1, f.z);
+  let dx = mix(mix(c100 - c000, c110 - c010, f.y), mix(c101 - c001, c111 - c011, f.y), f.z);
+  let dy = mix(x10 - x00, x11 - x01, f.z);
+  let dz = y1 - y0;
+  return vec4f(vec3f(dx, dy, dz) * (f32(res) / F.densBox.w), d);
+}
+
+/**
+ * Neighbour interaction: above the target density particles are pushed down
+ * the density gradient (they spread apart), below it they are pulled up it
+ * (they gather into clumps), so the cloud settles into blobs at the target.
+ */
+fn interactionForce(x: vec3f) -> vec3f {
+  let s = densitySample(x);
+  let goal = max(P.interactTarget, 0.01);
+  let excess = (s.w - goal) / goal;
+  // Gradient scaled to "density change across one cell", relative to the target.
+  let g = s.xyz * (F.densBox.w / F.densInfo.x) / goal;
+  if (excess > 0.0) {
+    return -g * min(excess, 4.0) * P.interactSeparation;
+  }
+  return g * (-excess) * P.interactCohesion;
+}
 
 // Curl of a vector potential made of three decorrelated noise fields.
 // Divergence-free: particles swirl and stretch but never bunch up.
@@ -65,7 +116,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   p.w += dt;
   if (p.w > v.w) {
     pos[i] = vec4f(r.xyz, 0.0);
-    vel[i] = vec4f(0.0, 0.0, 0.0, lifeFor(i, F.frame + 1u));
+    // Buoyant particles leave the source already rising, so they don't pile up there.
+    vel[i] = vec4f(0.0, max(P.fireBuoyancy, 0.0) * 0.12, 0.0, lifeFor(i, F.frame + 1u));
     return;
   }
 
@@ -79,6 +131,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     acc += sheetForce(x, F.time * P.sheetEvolve);
   }
   acc += cross(vec3f(0.0, 1.0, 0.0), x) * P.vortexStrength;
+  if (F.densInfo.w > 0.5) {
+    acc += interactionForce(x);
+  }
+  if (P.fireBuoyancy != 0.0) {
+    // Hot particles rise; once cooled to smoke they keep drifting up more slowly.
+    let h = heatOf(i, p);
+    acc.y += P.fireBuoyancy * (h + P.smokeRise * (1.0 - h));
+  }
+  if (P.fireTaper > 0.0) {
+    // Flames narrow toward the axis while they burn.
+    acc -= vec3f(x.x, 0.0, x.z) * P.fireTaper * heatOf(i, p);
+  }
 
   let rlen = length(x);
   if (rlen > 1e-5) {

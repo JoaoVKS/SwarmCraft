@@ -34,6 +34,37 @@ export const PARAM_HINTS: Record<string, string> = {
   containStrength: 'How hard the boundary pushes back. 0 lets particles escape.',
   drag: 'Air resistance. High drag = calm, damped motion; low drag = particles keep momentum and overshoot.',
   maxSpeed: 'Speed limit per particle. Keeps strong forces from exploding the simulation.',
+  droplets:
+    'Lit mode: draw each particle as a little ball (real depth per pixel, so lighting sees a sphere) instead of a flat disc. Use a bigger point size, PBR with low roughness and Normal smoothing 1 for glossy droplets.',
+  liquidSmoothing:
+    'Lit mode: blurs the particle depth (only between particles at a similar depth), so droplets that touch melt into one smooth liquid surface. 0 = off. Pair with Clumping / Separation.',
+  transmission:
+    'PBR: how much of the background shows through the particles, bent by refraction (glass / water). Reflections and highlights stay on top. Tinted by the particle color.',
+  ior: 'How strongly transparent particles bend what is behind them: 1 = not at all, 1.33 = water, 1.5 = glass.',
+  fireColors:
+    'Color particles by heat: born white-hot, cooling through yellow, orange and red into smoke. In Lit mode hot particles glow (Flame brightness). Needs a Lifetime so particles are reborn hot.',
+  fireBurnTime: 'Seconds a particle takes to cool from white-hot to smoke (each one varies a little). Also sets how long buoyancy lifts it hard.',
+  fireBuoyancy: 'Hot particles rise (negative: sink). Combine with a Lifetime, a low rest spring and some curl for flames.',
+  fireFlicker:
+    'Burn time varies across the fire and over time, so some areas lick up into tall tongues while others die down, and the pattern keeps shifting. 0 = even burn.',
+  fireTaper:
+    'Pulls hot particles in toward the vertical axis as they rise, so flames narrow into tongues instead of fanning out. Smoke is left free.',
+  flameSize:
+    'Lit mode with Fire colors: size (px at 1080p) of the soft glowing sprite each hot particle is drawn as. Bigger = smoother, brighter flames; smaller = sparks.',
+  smokeRise: 'How much of the buoyancy cooled particles (smoke) keep, so smoke keeps drifting up. 0 = smoke just hangs.',
+  fireBrightness: 'Lit mode: how strongly the hot particles glow; they also light the scene through GI and fog glow.',
+  smokeColor: 'Color of cooled particles (smoke).',
+  smokeVolume:
+    'Lit mode: render the particles as a volume through the voxel grid, so smoke becomes soft billowing clouds lit by the key light and the flames. With Fire colors, smoke particles are then drawn only as volume. 0 = off.',
+  smokeSoftness: 'Blur of the smoke volume (voxel grid mip level): higher = softer, rounder billows.',
+  interactCohesion:
+    'Particles in sparse areas are pulled toward denser ones: the cloud gathers into clumps and blobs (at the target density). 0 = off.',
+  interactSeparation:
+    'Particles in crowded areas are pushed apart: dense spots spread out until they are back at the target density. 0 = off.',
+  interactTarget:
+    'Density the clumping and separation aim for. 1 = the particles spread evenly through the contain sphere; higher = tighter, more compact clumps.',
+  interactRange:
+    'Distance over which particles feel each other (size of a density grid cell). Small = fine grain and sharp clumps (costs memory); large = big soft blobs.',
 
   // Structure
   restStrength: 'Spring pulling each particle toward its rest position (its spawn point, warped below). 0 = no structure, pure flow.',

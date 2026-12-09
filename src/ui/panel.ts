@@ -83,8 +83,8 @@ const SIGNAL_HINTS: Record<string, string> = {
  * only one folder is open at a time (accordion), so the panel stays short.
  */
 const TABS: { title: string; folders: string[] }[] = [
-  { title: 'Scene', folders: [FOLDERS.SIM, FOLDERS.FORCES, FOLDERS.STRUCT] },
-  { title: 'Look', folders: [FOLDERS.LOOK, FOLDERS.LIT, FOLDERS.GLOW, FOLDERS.BLOOM, FOLDERS.DOF, FOLDERS.TRAILS] },
+  { title: 'Scene', folders: [FOLDERS.SIM, FOLDERS.FORCES, FOLDERS.INTERACT, FOLDERS.FIRE, FOLDERS.STRUCT] },
+  { title: 'Look', folders: [FOLDERS.LOOK, FOLDERS.LIT, FOLDERS.LIQUID, FOLDERS.GLOW, FOLDERS.BLOOM, FOLDERS.DOF, FOLDERS.TRAILS] },
   { title: 'Light', folders: [FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GI] },
   { title: 'Audio', folders: [FOLDERS.AUDIO] },
   { title: 'Render', folders: [FOLDERS.RENDER] },
@@ -394,15 +394,24 @@ export function createPanel(
     shadowStrength: shadowsOn,
     shadowSoftness: shadowsOn,
     shadowBias: shadowsOn,
-    shadowArea: () => shadowsOn() || !!v.gi || !!v.fog,
+    shadowArea: () => shadowsOn() || !!v.gi || !!v.fog || Number(v.smokeVolume) > 0,
     shadowRes: shadowsOn,
     emissionMask: () => Number(v.emission) > 0,
     emissionThreshold: () => Number(v.emission) > 0 && v.emissionMask !== 0,
     giIntensity: () => !!v.gi,
     giOcclusion: () => !!v.gi,
     giReflections: () => !!v.gi && v.shadingModel === 1,
-    giDensity: () => !!v.gi || !!v.fog,
-    giRes: () => !!v.gi || !!v.fog,
+    giDensity: () => !!v.gi || !!v.fog || Number(v.smokeVolume) > 0,
+    giRes: () => !!v.gi || !!v.fog || Number(v.smokeVolume) > 0,
+    fireBurnTime: () => !!v.fireColors || Number(v.fireBuoyancy) !== 0,
+    smokeRise: () => Number(v.fireBuoyancy) !== 0,
+    fireBrightness: () => !!v.fireColors,
+    ior: () => Number(v.transmission) > 0,
+    fireFlicker: () => !!v.fireColors || Number(v.fireBuoyancy) !== 0,
+    fireTaper: () => Number(v.fireBuoyancy) !== 0 || !!v.fireColors,
+    flameSize: () => !!v.fireColors && v.renderMode === 0,
+    smokeColor: () => !!v.fireColors,
+    smokeSoftness: () => Number(v.smokeVolume) > 0,
     fogDensity: () => !!v.fog,
     fogColor: () => !!v.fog,
     fogAnisotropy: () => !!v.fog,
@@ -413,6 +422,8 @@ export function createPanel(
     groundShadow: () => v.groundMode === 1,
     groundFade: groundOn,
     focusDistance: () => !v.autoFocus,
+    interactTarget: () => Number(v.interactCohesion) > 0 || Number(v.interactSeparation) > 0,
+    interactRange: () => Number(v.interactCohesion) > 0 || Number(v.interactSeparation) > 0,
     outAudioStart: () => !!v.outAudioSync,
     cacheFormat: caching,
     cacheStride: caching,
@@ -423,7 +434,7 @@ export function createPanel(
   function syncVisibility() {
     const lit = registry.num('renderMode') === 0;
     const glowFolder = folders.get(FOLDERS.GLOW);
-    for (const f of [FOLDERS.LIT, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GI]) {
+    for (const f of [FOLDERS.LIT, FOLDERS.LIQUID, FOLDERS.LIGHTS, FOLDERS.ENV, FOLDERS.SHADOWS, FOLDERS.GI]) {
       const folder = folders.get(f);
       if (folder) folder.hidden = !lit;
     }

@@ -105,6 +105,11 @@ fn spawn(i: u32) -> vec4f {
       let w = (f32(gz) + 0.5) / f32(side) * 2.0 - 1.0;
       result = vec4f(u * R * 1.6, 0.0, w * R * 1.6, f32(gz) / f32(side));
     }
+    case 7u: { // flat disc on the XZ plane (a fire base), slightly thick
+      let a = TAU * rand2(i, 5u);
+      let rad = R * sqrt(rand2(i, 6u));
+      result = vec4f(cos(a) * rad, (rand2(i, 8u) - 0.5) * 0.08 * R, sin(a) * rad, rad / R);
+    }
     case 5u, 6u: { // loaded mesh: surface, or vertices (also used when it has no faces)
       var p: vec3f;
       if (u32(P.spawnShape) == 5u && M.triangles > 0u) {

@@ -19,6 +19,9 @@ import composite from './composite.wgsl?raw';
 import fxaa from './fxaa.wgsl?raw';
 import taa from './taa.wgsl?raw';
 import voxel from './voxel.wgsl?raw';
+import density from './density.wgsl?raw';
+import flameDraw from './flameDraw.wgsl?raw';
+import liquid from './liquid.wgsl?raw';
 import pointRaster from './pointRaster.wgsl?raw';
 
 export interface ShaderSources {
@@ -41,6 +44,9 @@ export interface ShaderSources {
   fxaa: string;
   taa: string;
   voxel: string;
+  density: string;
+  flameDraw: string;
+  liquid: string;
   pointRaster: string;
 }
 
@@ -64,5 +70,8 @@ export const shaderSources: ShaderSources = {
   fxaa,
   taa,
   voxel,
+  density,
+  flameDraw,
+  liquid,
   pointRaster,
 };

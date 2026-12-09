@@ -778,7 +778,7 @@ async function boot() {
 
     if (rendering) {
       // The offline loop owns the GPU and canvas; just keep the overlay fresh.
-      statsEl.textContent = `${(engine.count / 1e6).toFixed(2)}M particles · ${engine.width}×${engine.height}\n${renderText}`;
+      statsEl.textContent = `${formatCount(engine.count)} particles · ${engine.width}×${engine.height}\n${renderText}`;
       requestAnimationFrame(tick);
       return;
     }
@@ -828,7 +828,7 @@ async function boot() {
         ? `gpu    ${t.total.toFixed(2)} ms  (sim ${t.sim.toFixed(2)} · render ${t.render.toFixed(2)})`
         : 'gpu    n/a (timestamp-query unsupported)';
       statsEl.textContent = [
-        `${(engine.count / 1e6).toFixed(2)}M particles · ${engine.width}×${engine.height}`,
+        `${formatCount(engine.count)} particles · ${engine.width}×${engine.height}`,
         `fps    ${fps.toFixed(0)}   cpu ${cpuMs.toFixed(2)} ms`,
         gpuLine,
         `adapter ${gpu.adapterLabel}`,
@@ -848,3 +848,8 @@ boot().catch((e) => {
   console.error(e);
   showError(e instanceof Error ? e.message : String(e));
 });
+
+/** Particle count for the stats box: 1.25M, or 2.0k when small. */
+function formatCount(n: number): string {
+  return n >= 1e5 ? `${(n / 1e6).toFixed(2)}M` : `${(n / 1e3).toFixed(1)}k`;
+}

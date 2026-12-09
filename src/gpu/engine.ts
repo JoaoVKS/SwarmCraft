@@ -8,7 +8,8 @@ import type { GpuContext } from './device';
 /**
  * Owns every GPU resource and records one frame:
  *
- *   sim pass      init (on respawn) + N × simulate + trail record   [timestamps 0,1]
+ *   sim pass      init (on respawn) + (interaction) density grid + N × simulate
+ *                 + trail record                                     [timestamps 0,1]
  *   Lit mode:     particle discs -> key light shadow map (render, optional)
  *                 (GI / fog) particles -> voxel grid -> 3D texture + mips (compute)
  *                 particle discs (+ ground quad) -> G-buffer (render) [2,3]
@@ -18,6 +19,7 @@ import type { GpuContext } from './device';
  *   Glow mode:    splat into u32 accumulation (compute)              [2,3]
  *                 resolve accumulation -> hdrA (compute)             [4,5]
  *     … or with depth of field: CoC-sized bokeh sprites -> hdrA (render, additive)
+ *   Lit + fire    burning particles as additive flame sprites into hdrA (render)
  *   trails        ribbons, additive into hdrA (render)
  *   Lit + DoF     gather blur hdrA -> hdrB (compute)
  *   bloom         downsample / upsample chain from the current HDR (compute)
@@ -31,7 +33,11 @@ import type { GpuContext } from './device';
  */
 
 const WORKGROUP = 256;
-const FRAME_BYTES = 432;
+const FRAME_BYTES = 464;
+/** Largest neighbour density grid (cells per edge). */
+const DENS_MAX_RES = 128;
+/** Most flame sprites drawn (flameDraw.wgsl FLAME_MAX_SPRITES). */
+const FLAME_MAX_SPRITES = 400_000;
 /** Most particles the shadow pass and the voxel splat take; past this they use a sample. */
 const SHADOW_MAX_PARTICLES = 1_000_000;
 const VOXEL_MAX_PARTICLES = 1_000_000;
@@ -123,6 +129,10 @@ interface Pipelines {
   bokeh: GPURenderPipeline;
   trailRecord: GPUComputePipeline;
   trailDraw: GPURenderPipeline;
+  flameDraw: GPURenderPipeline;
+  litSphere: GPURenderPipeline;
+  liquidH: GPUComputePipeline;
+  liquidV: GPUComputePipeline;
   dof: GPUComputePipeline;
   bloomDownFirst: GPUComputePipeline;
   bloomDown: GPUComputePipeline;
@@ -135,6 +145,8 @@ interface Pipelines {
   voxSplat: GPUComputePipeline;
   voxResolve: GPUComputePipeline;
   voxDown: GPUComputePipeline;
+  densSplat: GPUComputePipeline;
+  densResolve: GPUComputePipeline;
   pointDepth: GPUComputePipeline;
   pointColor: GPUComputePipeline;
   pointResolve: GPUComputePipeline;
@@ -171,6 +183,11 @@ interface BindGroups {
   voxSplat: GPUBindGroup | null;
   voxResolve: GPUBindGroup | null;
   voxDown: GPUBindGroup[]; // mip i (>= 1)
+  dens: GPUBindGroup | null;
+  densRead: GPUBindGroup;
+  flame: GPUBindGroup;
+  liquidH: GPUBindGroup; // viewDepth -> liquidTmp
+  liquidV: GPUBindGroup; // liquidTmp -> viewDepth
   pointRaster: GPUBindGroup;
 }
 
@@ -198,7 +215,7 @@ export class Engine {
 
   private readonly bgl: Record<
     | 'sim' | 'draw' | 'splat' | 'resolve' | 'shade' | 'present' | 'export' | 'trailRW' | 'trailRO' | 'dof' | 'bloom'
-    | 'voxSplat' | 'voxResolve' | 'voxDown' | 'pointRaster' | 'fog'
+    | 'voxSplat' | 'voxResolve' | 'voxDown' | 'pointRaster' | 'fog' | 'dens' | 'densRead' | 'flame' | 'liquid'
     | 'composite' | 'pack' | 'presentAccum' | 'mesh' | 'anim' | 'fxaa' | 'taa',
     GPUBindGroupLayout
   >;
@@ -210,6 +227,8 @@ export class Engine {
   private hdrB?: GPUTexture;
   /** Volumetric fog at half resolution (rgb in-scatter, a transmittance). */
   private fogTex?: GPUTexture;
+  /** Liquid smoothing: depth after the horizontal blur. */
+  private liquidTmp?: GPUTexture;
   private bloomDown: GPUTexture[] = [];
   private bloomUp: GPUTexture[] = [];
   private trails?: GPUBuffer;
@@ -256,6 +275,13 @@ export class Engine {
   private voxRes = 0;
   private voxOn = false;
   private readonly voxDummy: GPUTexture;
+  /** Neighbour density grid: particle counts (atomic) and the smoothed field the sim reads. */
+  private densCounts?: GPUBuffer;
+  private densField?: GPUBuffer;
+  private readonly densDummy: GPUBuffer;
+  private densRes = 0;
+  /** Min corner and edge of the density grid (world), set by ensureDensity. */
+  private densBox: [number, number, number, number] = [0, 0, 0, 1];
   private readonly voxSampler: GPUSampler;
   private accum?: GPUBuffer;
   /** Attachment views, made once per resize instead of every frame. */
@@ -336,6 +362,24 @@ export class Engine {
           storage(4, C, 'storage'),
           storage(5, C, 'storage'),
         ],
+      }),
+      // Separate group so init (sim + mesh layouts) stays within 8 storage buffers.
+      densRead: d.createBindGroupLayout({ label: 'densRead', entries: [storage(0, C, 'read-only-storage')] }),
+      liquid: d.createBindGroupLayout({
+        label: 'liquid',
+        entries: [
+          { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 1, visibility: C, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 2, visibility: C, storageTexture: { access: 'write-only', format: 'r32float' } },
+        ],
+      }),
+      flame: d.createBindGroupLayout({
+        label: 'flame',
+        entries: [{ binding: 0, visibility: Fr, texture: { sampleType: 'unfilterable-float' } }],
+      }),
+      dens: d.createBindGroupLayout({
+        label: 'dens',
+        entries: [storage(0, C, 'storage'), storage(1, C, 'storage')],
       }),
       mesh: d.createBindGroupLayout({
         label: 'mesh',
@@ -497,6 +541,7 @@ export class Engine {
     this.envBuf = d.createBuffer({ label: 'env', size: ENV_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.envTex = d.createTexture({ label: 'env', size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     this.matcapTex = d.createTexture({ label: 'matcap', size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.densDummy = d.createBuffer({ label: 'densDummy', size: 16, usage: GPUBufferUsage.STORAGE });
     this.voxDummy = d.createTexture({ label: 'voxDummy', size: [1, 1, 1], dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING });
     this.voxSampler = d.createSampler({
       magFilter: 'linear',
@@ -563,11 +608,11 @@ export class Engine {
     };
 
     const layout = (...groups: GPUBindGroupLayout[]) => d.createPipelineLayout({ bindGroupLayouts: groups });
-    const compute = async (name: string, body: string, pl: GPUPipelineLayout) =>
+    const compute = async (name: string, body: string, pl: GPUPipelineLayout, entryPoint = 'main') =>
       d.createComputePipelineAsync({
         label: name,
         layout: pl,
-        compute: { module: await moduleFor(name, body), entryPoint: 'main' },
+        compute: { module: await moduleFor(name, body), entryPoint },
       });
 
     try {
@@ -597,7 +642,7 @@ export class Engine {
       const shadeModule = await moduleFor('shade', src.shade);
       const [init, simulate, shade, fog, splat, resolve, lit, present, shadow, ground] = await Promise.all([
         compute('init', src.init, layout(b.sim, b.mesh)),
-        compute('simulate', src.simulate, layout(b.sim)),
+        compute('simulate', src.simulate, layout(b.sim, b.densRead)),
         d.createComputePipelineAsync({ label: 'shade', layout: layout(b.draw, b.shade), compute: { module: shadeModule, entryPoint: 'main' } }),
         d.createComputePipelineAsync({ label: 'fog', layout: layout(b.draw, b.fog), compute: { module: shadeModule, entryPoint: 'fogHalf' } }),
         compute('splat', src.splat, layout(b.draw, b.splat)),
@@ -646,6 +691,30 @@ export class Engine {
         color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
         alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
       };
+      const flameModule = await moduleFor('flameDraw', src.flameDraw);
+      const flameDraw = await d.createRenderPipelineAsync({
+        label: 'flameDraw',
+        layout: layout(b.draw, b.flame),
+        vertex: { module: flameModule, entryPoint: 'vs' },
+        fragment: { module: flameModule, entryPoint: 'fs', targets: [{ format: 'rgba16float', blend: additive }] },
+        primitive: { topology: 'triangle-strip' },
+      });
+      const [litSphere, liquidH, liquidV] = await Promise.all([
+        d.createRenderPipelineAsync({
+          label: 'litSphere',
+          layout: layout(b.draw),
+          vertex: { module: litModule, entryPoint: 'vs' },
+          fragment: {
+            module: litModule,
+            entryPoint: 'fsSphere',
+            targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+          },
+          primitive: { topology: 'triangle-strip' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        compute('liquid', src.liquid, layout(b.draw, b.liquid), 'blurH'),
+        compute('liquid', src.liquid, layout(b.draw, b.liquid), 'blurV'),
+      ]);
       const bokehModule = await moduleFor('bokeh', src.bokeh);
       const trailDrawModule = await moduleFor('trailDraw', src.trailDraw);
       const bloomModule = await moduleFor('bloom', src.bloom);
@@ -722,6 +791,10 @@ export class Engine {
         voxelEntry('resolve', b.voxResolve),
         voxelEntry('downsample', b.voxDown),
       ]);
+      const densModule = await moduleFor('density', src.density);
+      const densEntry = (entryPoint: string) =>
+        d.createComputePipelineAsync({ label: `density.${entryPoint}`, layout: layout(b.draw, b.dens), compute: { module: densModule, entryPoint } });
+      const [densSplat, densResolve] = await Promise.all([densEntry('splat'), densEntry('resolve')]);
       const pointModule = await moduleFor('pointRaster', src.pointRaster);
       const pointEntry = (entryPoint: string) =>
         d.createComputePipelineAsync({ label: `pointRaster.${entryPoint}`, layout: layout(b.draw, b.pointRaster), compute: { module: pointModule, entryPoint } });
@@ -730,8 +803,8 @@ export class Engine {
       if (errors.length) return errors.join('\n');
       this.pipes = {
         init, bind, deform, deformSnap, simulate, shade, fog, splat, resolve, lit, shadow, ground, present, bounds, packPos, packColor, packVel, packAge,
-        bokeh, trailDraw, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum, fxaa, taa,
-        voxSplat, voxResolve, voxDown, pointDepth, pointColor, pointResolve,
+        bokeh, trailDraw, flameDraw, litSphere, liquidH, liquidV, trailRecord, dof, bloomDownFirst, bloomDown, bloomUp, composite, packHalf, presentAccum, fxaa, taa,
+        voxSplat, voxResolve, voxDown, densSplat, densResolve, pointDepth, pointColor, pointResolve,
       };
       return null;
     } catch (e) {
@@ -899,7 +972,7 @@ export class Engine {
     w = Math.max(1, Math.floor(w));
     h = Math.max(1, Math.floor(h));
     if (w === this.width && h === this.height) return;
-    for (const t of [this.albedo, this.viewDepth, this.depth, this.hdr, this.hdrB, this.fogTex, this.ldr, ...this.taaHist, ...this.bloomDown, ...this.bloomUp]) {
+    for (const t of [this.albedo, this.viewDepth, this.liquidTmp, this.depth, this.hdr, this.hdrB, this.fogTex, this.ldr, ...this.taaHist, ...this.bloomDown, ...this.bloomUp]) {
       t?.destroy();
     }
     this.accum?.destroy();
@@ -912,6 +985,7 @@ export class Engine {
     const ST = GPUTextureUsage.STORAGE_BINDING; // written by the compute point rasterizer
     this.albedo = d.createTexture({ label: 'albedo', size, format: 'rgba16float', usage: RA | TB | ST });
     this.viewDepth = d.createTexture({ label: 'viewDepth', size, format: 'r32float', usage: RA | TB | ST });
+    this.liquidTmp = d.createTexture({ label: 'liquidTmp', size, format: 'r32float', usage: TB | ST });
     this.depth = d.createTexture({ label: 'depth', size, format: 'depth24plus', usage: RA });
     this.hdr = d.createTexture({ label: 'hdrA', size, format: 'rgba16float', usage: SB | TB | RA });
     this.hdrB = d.createTexture({ label: 'hdrB', size, format: 'rgba16float', usage: SB | TB | RA });
@@ -969,6 +1043,20 @@ export class Engine {
     const trails = this.trails!;
     return {
       sim: d.createBindGroup({ layout: this.bgl.sim, entries: [...particles, buf(5, this.restNrm!)] }),
+      densRead: d.createBindGroup({ layout: this.bgl.densRead, entries: [buf(0, this.densField ?? this.densDummy)] }),
+      flame: d.createBindGroup({ layout: this.bgl.flame, entries: [tex(0, this.viewDepth!)] }),
+      liquidH: d.createBindGroup({
+        layout: this.bgl.liquid,
+        entries: [tex(0, this.albedo!), tex(1, this.viewDepth!), tex(2, this.liquidTmp!)],
+      }),
+      liquidV: d.createBindGroup({
+        layout: this.bgl.liquid,
+        entries: [tex(0, this.albedo!), tex(1, this.liquidTmp!), tex(2, this.viewDepth!)],
+      }),
+      dens:
+        this.densCounts && this.densField
+          ? d.createBindGroup({ layout: this.bgl.dens, entries: [buf(0, this.densCounts), buf(1, this.densField)] })
+          : null,
       draw: d.createBindGroup({ layout: this.bgl.draw, entries: particles }),
       splat: d.createBindGroup({ layout: this.bgl.splat, entries: [buf(0, this.accum!)] }),
       resolve: d.createBindGroup({ layout: this.bgl.resolve, entries: [buf(0, this.accum!), tex(1, this.hdr!)] }),
@@ -1124,7 +1212,9 @@ export class Engine {
    */
   private ensureVoxels(): boolean {
     const reg = this.registry;
-    const want = reg.num('renderMode') === 0 && (reg.bool('gi') || (reg.bool('fog') && reg.num('fogGlow') > 0));
+    const want =
+      reg.num('renderMode') === 0 &&
+      (reg.bool('gi') || (reg.bool('fog') && reg.num('fogGlow') > 0) || reg.num('smokeVolume') > 0);
     const res = want ? Math.max(16, Math.round(reg.num('giRes')) || 64) : 0;
     if (res !== this.voxRes) {
       this.voxAccum?.destroy();
@@ -1148,6 +1238,34 @@ export class Engine {
     }
     this.voxOn = res > 0;
     return this.voxOn;
+  }
+
+  /**
+   * Allocates (or frees) the neighbour density grid: on while Clumping or
+   * Separation is above 0. The grid is a cube around the origin covering the
+   * contain sphere and the spawn shape, with cells "Range" wide.
+   */
+  private ensureDensity(): boolean {
+    const reg = this.registry;
+    const on = reg.num('interactCohesion') > 0 || reg.num('interactSeparation') > 0;
+    const half = Math.max(reg.num('containRadius'), reg.num('spawnRadius')) * 1.3;
+    const range = Math.max(0.005, reg.num('interactRange'));
+    const res = on ? Math.max(16, Math.min(DENS_MAX_RES, Math.round((2 * half) / range))) : 0;
+    this.densBox = [-half, -half, -half, 2 * half];
+    if (res !== this.densRes) {
+      this.densCounts?.destroy();
+      this.densField?.destroy();
+      this.densCounts = undefined;
+      this.densField = undefined;
+      if (res > 0) {
+        const d = this.device;
+        this.densCounts = d.createBuffer({ label: 'densCounts', size: res ** 3 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this.densField = d.createBuffer({ label: 'densField', size: res ** 3 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      }
+      this.densRes = res;
+      this.groups = null;
+    }
+    return res > 0;
   }
 
   /** (Re)allocates the key light shadow map for the "Shadow map size" setting. */
@@ -1250,6 +1368,14 @@ export class Engine {
     const cell = edge / voxRes;
     f.set([...center.map((c) => Math.round(c / cell) * cell - edge / 2), edge], 100);
     f.set([voxRes, this.voxTex?.mipLevelCount ?? 1, this.voxOn ? 1 : 0, this.voxelStride()], 104);
+    // Neighbour density grid. Density 1 = all particles spread evenly over the
+    // space they roam (the contain sphere, or the spawn shape if larger).
+    const densRes = this.densRes || 16;
+    const cellVol = (this.densBox[3] / densRes) ** 3;
+    const r = Math.max(0.05, this.registry.num('spawnRadius'), this.registry.num('containRadius'));
+    const perCell = Math.max(1e-6, (this.count * cellVol) / ((4 / 3) * Math.PI * r ** 3));
+    f.set(this.densBox, 108);
+    f.set([densRes, this.voxelStride(), perCell, this.densRes > 0 ? 1 : 0], 112);
     this.device.queue.writeBuffer(this.frameBuf, 0, this.frameData);
   }
 
@@ -1487,6 +1613,7 @@ export class Engine {
     this.ensureTrails();
     this.ensureShadowMap();
     this.ensureVoxels();
+    const densOn = this.ensureDensity();
     const groups = (this.groups ??= this.buildGroups());
     const reg = this.registry;
     const d = this.device;
@@ -1535,6 +1662,8 @@ export class Engine {
 
     // ── Simulation ──
     {
+      const interact = densOn && simDt > 0 && groups.dens;
+      if (interact) enc.clearBuffer(this.densCounts!);
       const pass = enc.beginComputePass({ label: 'sim', timestampWrites: this.tsWrites(0) });
       pass.setBindGroup(0, groups.sim);
       if (this.needInit) {
@@ -1559,7 +1688,19 @@ export class Engine {
         }
         this.dispatchParticles(pass);
       }
+      if (interact) {
+        // Density of last frame's positions: counts -> smoothed field (once per frame, not per substep).
+        pass.setBindGroup(0, groups.draw);
+        pass.setBindGroup(1, groups.dens!);
+        pass.setPipeline(pipes.densSplat);
+        this.dispatchThreads(pass, Math.ceil(this.count / this.voxelStride()));
+        pass.setPipeline(pipes.densResolve);
+        const n = Math.ceil(this.densRes / 4);
+        pass.dispatchWorkgroups(n, n, n);
+        pass.setBindGroup(0, groups.sim);
+      }
       if (simDt > 0) {
+        pass.setBindGroup(1, groups.densRead);
         pass.setPipeline(pipes.simulate);
         for (let s = 0; s < substeps; s++) this.dispatchParticles(pass);
       }
@@ -1644,7 +1785,8 @@ export class Engine {
         vox.end();
       }
       const sizePx = Math.max((reg.num('pointSize') * this.height) / 1080, 1);
-      if (sizePx <= COMPUTE_RASTER_MAX_PX) {
+      const droplets = reg.bool('droplets');
+      if (sizePx <= COMPUTE_RASTER_MAX_PX && !droplets) {
         // Small points: compute rasterizer (no triangle-rate limit).
         enc.clearBuffer(this.accum!, 0, this.width * this.height * 4);
         const pass = enc.beginComputePass({ label: 'lit-gbuffer-compute', timestampWrites: this.tsWrites(2) });
@@ -1672,7 +1814,7 @@ export class Engine {
           },
           timestampWrites: this.tsWrites(2),
         });
-        pass.setPipeline(pipes.lit);
+        pass.setPipeline(droplets ? pipes.litSphere : pipes.lit);
         pass.setBindGroup(0, groups.draw);
         pass.draw(4, this.count);
         // Ground plane (not seen from below: it would hide everything above it).
@@ -1683,7 +1825,19 @@ export class Engine {
         pass.end();
       }
 
-      if (reg.bool('fog') && reg.num('fogDensity') > 0) {
+      if (reg.num('liquidSmoothing') > 0) {
+        const liq = enc.beginComputePass({ label: 'liquid' });
+        liq.setBindGroup(0, groups.draw);
+        liq.setPipeline(pipes.liquidH);
+        liq.setBindGroup(1, groups.liquidH);
+        liq.dispatchWorkgroups(tilesX, tilesY);
+        liq.setPipeline(pipes.liquidV);
+        liq.setBindGroup(1, groups.liquidV);
+        liq.dispatchWorkgroups(tilesX, tilesY);
+        liq.end();
+      }
+
+      if ((reg.bool('fog') && reg.num('fogDensity') > 0) || (this.voxOn && reg.num('smokeVolume') > 0)) {
         const fog = enc.beginComputePass({ label: 'fog' });
         fog.setPipeline(pipes.fog);
         fog.setBindGroup(0, groups.draw);
@@ -1713,6 +1867,19 @@ export class Engine {
       resolve.setBindGroup(1, groups.resolve);
       resolve.dispatchWorkgroups(tilesX, tilesY);
       resolve.end();
+    }
+
+    // ── Lit fire: burning particles as additive flame sprites ──
+    if (lit && reg.bool('fireColors')) {
+      const pass = enc.beginRenderPass({
+        label: 'flames',
+        colorAttachments: [{ view: views.hdr, loadOp: 'load', storeOp: 'store' }],
+      });
+      pass.setPipeline(pipes.flameDraw);
+      pass.setBindGroup(0, groups.draw);
+      pass.setBindGroup(1, groups.flame);
+      pass.draw(4, Math.min(this.count, FLAME_MAX_SPRITES));
+      pass.end();
     }
 
     // ── Trails (additive ribbons on top of the image) ──
